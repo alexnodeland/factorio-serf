@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 import time
+from typing import Callable
 
 from .rcon import Crew, GameError, Rcon, RconError
 
@@ -22,7 +23,8 @@ GPS = re.compile(r"\[gps=\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]")  # [gps=x,y]: no 
 
 
 def serf_name(asked: str | None, player: str, taken: set[str]) -> str:
-    """The name for a new serf: what the player asked for, else "serf", else "<player>-serf" (then -2, -3...)."""
+    """The name for a new serf: what the player asked for, else "serf", else "<player>-serf" (then -2, -3...).
+    `taken` is every name in use, the asking app's own serfs included."""
     if asked:
         return asked
     base = re.sub(r"[^\w-]", "", player) or "player"
@@ -105,7 +107,8 @@ class Game:
             ev = await self.events.get()
             if ev.get("type") != "add":
                 continue
-            taken = {a["name"] for a in (await self.call("list")).get("agents") or [] if a.get("client") != self.client}
+            # every name in use (none of this app's are: it has none yet, or it would have taken one over above)
+            taken = {a["name"] for a in (await self.call("list")).get("agents") or []}
             asked = ev.get("name") if ev.get("name") not in not_names else None
             self.name = serf_name(asked or wanted, self.you or ev.get("player") or "", taken)
             return ev
@@ -126,34 +129,40 @@ class Game:
         while True:
             try:
                 d = await self.call("poll", timeout=15)
-                self.last_poll = time.time()
-                self.tick = d.get("tick", self.tick)
-                self.empty = self.idle_when_empty and d.get("players") == 0  # a mod before this field: never empty
-                self.players = d.get("players")  # players online (None from a mod before 0.3.5)
+                self._took(d)
                 for c in d.get("chat") or []:
                     await self.chat.put(c)
                 for ev in d.get("events") or []:
                     await self.events.put(ev)
-                for name, rs in (d.get("results") or {}).items():
-                    if name != self.name:
-                        continue
-                    for r in rs:
-                        data = r.pop("data", None)
-                        if isinstance(data, dict):
-                            for k, v in data.items():
-                                r.setdefault(k, v)
-                        jid = r.get("id")
-                        fut = self._waiters.pop(jid, None)
-                        if fut and not fut.done():
-                            fut.set_result(r)
-                        else:
-                            self._results[jid] = r
+                self._take_results((d.get("results") or {}).get(self.name) or [])
             except asyncio.CancelledError:
                 raise
             except (GameError, RconError, asyncio.TimeoutError) as e:
                 log.warning("poll failed: %r", e)
                 await asyncio.sleep(1)
             await asyncio.sleep(5.0 if self.empty else self.poll_secs)
+
+    def _took(self, d: dict) -> None:
+        """What every poll says about the game itself (the same for every serf of the app)."""
+        self.last_poll = time.time()
+        self.tick = d.get("tick", self.tick)
+        self.empty = self.idle_when_empty and d.get("players") == 0  # a mod before this field: never empty
+        self.players = d.get("players")  # players online (None from a mod before 0.3.5)
+
+    def _take_results(self, rs: list | None) -> None:
+        """This serf's job results: to whoever waits for the job, else kept until someone does."""
+        for r in rs if isinstance(rs, list) else []:
+            data = r.pop("data", None)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    r.setdefault(k, v)
+            jid = r.get("id")
+            fut = self._waiters.pop(jid, None)
+            if fut and not fut.done():
+                fut.set_result(r)
+            else:
+                self._results[jid] = r
+
 
     # ------------------------------------------------------------------ actions
     async def act(self, actions: list[dict], replace: bool = False) -> list[int]:
@@ -295,3 +304,104 @@ class Game:
 
     async def eval(self, code: str):
         return (await self.call("eval", code=code, timeout=60)).get("result")
+
+
+class Hub:
+    """One game link for a player's own app that runs several serfs (UDP): the mod knows the app as one client, so
+    one poll loop reads its feed and hands it out. Each serf is a Game view (`view`) that never polls: its job results
+    and the events about it go to it, a player's `/serf add` to `adds`, a serf's removal to `removed` as well, a taught
+    design to one serf only (they share the library), and each chat line to `route`, which says which serfs act on
+    it; the rest get it as context only (`_context`). Two apps on one player would each poll the same client's feed
+    and steal each other's lines and results, so this is the way to have more than one serf."""
+
+    def __init__(self, crew: Crew, poll_secs: float = 0.25, idle_when_empty: bool = False):
+        self.crew, self.poll_secs, self.idle_when_empty = crew, poll_secs, idle_when_empty
+        self.views: list[Game] = []
+        self.adds: asyncio.Queue = asyncio.Queue()
+        self.removed: asyncio.Queue = asyncio.Queue()
+        # chat line -> names of the serfs that act on it (None: every serf acts on every line)
+        self.route: Callable[[dict], set[str]] | None = None
+        self.you: str | None = None
+        self.client: str | None = None
+        self.tick, self.players, self.empty, self.last_poll = 0, None, False, 0.0
+        self._task: asyncio.Task | None = None
+
+    async def call(self, op: str, timeout: float = 30, **kw):
+        return await self.crew.call(op, timeout=timeout, **kw)
+
+    async def start(self) -> None:
+        d = await self.call("poll")  # start the feed now: no stale chat
+        if isinstance(d, dict):
+            self.you, self.client = d.get("you"), d.get("client")
+        self._task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except BaseException:
+                pass
+
+    def view(self, name: str) -> Game:
+        g = Game(self.crew, name, self.poll_secs, self.idle_when_empty)
+        g.you, g.client, g.tick, g.players, g.empty = self.you, self.client, self.tick, self.players, self.empty
+        self.views.append(g)
+        return g
+
+    def drop(self, g: Game) -> None:
+        if g in self.views:
+            self.views.remove(g)
+
+    async def owned(self) -> list[dict]:
+        """The serfs in this world this app's client already owns (taken over at start)."""
+        agents = (await self.call("list")).get("agents") or []
+        return [a for a in agents if isinstance(a, dict) and a.get("client") == self.client]
+
+    async def taken(self) -> set[str]:
+        """Every serf name in use in this world, the app's own included (a second serf can't be called "serf" too)."""
+        agents = (await self.call("list")).get("agents") or []
+        return {a["name"] for a in agents if isinstance(a, dict) and a.get("name")}
+
+    async def _loop(self) -> None:
+        while True:
+            try:
+                self.take(await self.call("poll", timeout=15))
+            except asyncio.CancelledError:
+                raise
+            except (GameError, RconError, asyncio.TimeoutError) as e:
+                log.warning("poll failed: %r", e)
+                await asyncio.sleep(1)
+            await asyncio.sleep(5.0 if self.empty else self.poll_secs)
+
+    def take(self, d: dict) -> None:
+        """One poll's worth, handed out."""
+        if not isinstance(d, dict):
+            return
+        self.last_poll = time.time()
+        self.tick = d.get("tick", self.tick)
+        self.empty = self.idle_when_empty and d.get("players") == 0
+        self.players = d.get("players")
+        views = list(self.views)
+        results = d.get("results") or {}
+        for g in views:
+            g._took(d)
+            g._take_results(results.get(g.name) if isinstance(results, dict) else [])
+        for ev in d.get("events") or []:
+            kind, agent = ev.get("type"), ev.get("agent")
+            if kind == "add":
+                self.adds.put_nowait(ev)
+                continue
+            if kind == "learn":  # Teach serf: one serf learns it for all (designs go to the shared library)
+                if views:
+                    views[0].events.put_nowait(ev)
+                continue
+            if kind == "removed" and any(g.name == agent for g in views):
+                self.removed.put_nowait(ev)
+            for g in views:
+                if not agent or g.name == agent:
+                    g.events.put_nowait(ev)
+        for c in d.get("chat") or []:
+            acting = self.route(c) if self.route else None
+            for g in views:
+                g.chat.put_nowait(c if acting is None or g.name in acting else {**c, "_context": True})
