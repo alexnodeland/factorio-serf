@@ -320,8 +320,11 @@ function panel.on_click(e)
   local el = e.element
   if not (el and el.valid) then return end
   local p = game.get_player(e.player_index)
-  if el.name == TASKS .. "_close" or el.name == TASKS .. "_open" then panel.toggle_tasks(p) end
-  if el.name == NOTE .. "_close" and p.gui.screen[NOTE] then p.gui.screen[NOTE].destroy() end
+  -- Read the name once: toggle_tasks can destroy the clicked button (it lives in the tasks window), and touching
+  -- el afterwards is a fatal "LuaGuiElement was invalid" error that ends a multiplayer game.
+  local name = el.name
+  if name == TASKS .. "_close" or name == TASKS .. "_open" then panel.toggle_tasks(p) return end
+  if name == NOTE .. "_close" and p.gui.screen[NOTE] then p.gui.screen[NOTE].destroy() end
 end
 
 -- A window with something the serf looked up for this player (its in-game wiki): a title and text they can scroll,
