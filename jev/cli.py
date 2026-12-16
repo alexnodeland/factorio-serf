@@ -9,9 +9,11 @@
 Options: --name serf, --no-think (Sonnet + code only, no Opus), --effort for the thinker, --capture DIR (players'
 orders become test cases, and a "!" line in chat saves a flag for the developer: jev/capture.py), --note TEXT (said
 after the greeting: what changed since the last restart).
-Logs go to ~/.local/state/jev/<time>/ (actor.jsonl, quick.jsonl). The library (lessons, designs) is JEV_LIBRARY,
-<repo>/library, or ~/.local/share/factorio-serf/library for an installed app. Ctrl-C stops it; the character
-stays in the game.
+Over UDP one app runs all of the player's serfs (jev/team.py): each /serf add brings in another, up to the server's
+cap; name them with /serf add <name> and talk to one with @<name>, to whichever is free with @serf, to all with @all.
+Logs go to ~/.local/state/jev/<time>/ (actor.jsonl, quick.jsonl; over UDP, one folder per serf). The library
+(lessons, designs) is JEV_LIBRARY, <repo>/library, or ~/.local/share/factorio-serf/library for an installed app.
+Ctrl-C stops it; the characters stay in the game.
 """
 from __future__ import annotations
 
@@ -41,20 +43,13 @@ async def play(a) -> None:
         from .udp import UdpCrew
         u = UdpCrew(a.udp)
         await u.connect()
-        g = Game(u, a.name or "serf")
-        spawn = {}
+        return await play_own(a, u)
     state = Path.home() / ".local" / "state" / "jev" / time.strftime("%Y%m%d-%H%M%S")
     state.mkdir(parents=True, exist_ok=True)
     jev = reader(log_path=state / "quick.jsonl")
     if a.quick_model:
         jev.model = MODELS.get(a.quick_model, a.quick_model)
-    if a.rcon:
-        await g.start(**spawn)
-    else:
-        await g.start(spawn=False)
-        model = await own_serf(g, a.name)
-        if model and not a.model:  # "/serf add sonnet"
-            a.model = model
+    await g.start(**spawn)
     if g.away:
         # sent away in an earlier session: it stays away until a player calls it back
         print(f"{g.name} is away (a player sent it off); waiting for /serf join", flush=True)
@@ -98,6 +93,32 @@ async def play(a) -> None:
     print(f"jev: {jev.stats.as_dict()}", flush=True)
     if actor.thinker:
         print(f"thinker: {actor.thinker.stats}", flush=True)
+
+
+async def play_own(a, crew) -> None:
+    """A player's own app (UDP): their serfs in this world, one actor each (jev/team.py). It takes over the serfs
+    they already have here, then each /serf add brings in another, up to the server's cap."""
+    from .game import Hub
+    from .team import Team
+    state = Path.home() / ".local" / "state" / "jev" / time.strftime("%Y%m%d-%H%M%S")
+    state.mkdir(parents=True, exist_ok=True)
+    jev = reader(log_path=state / "quick.jsonl")
+    if a.quick_model:
+        jev.model = MODELS.get(a.quick_model, a.quick_model)
+    hub = Hub(crew)
+    await hub.start()
+    team = Team(hub, jev, state, think=not a.no_think, effort=a.effort, model=a.model, share=a.share, wanted=a.name,
+                note=a.note)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+    try:
+        await team.run(stop)
+    finally:
+        await hub.stop()
+        await jev.close()
+    print(f"jev: {jev.stats.as_dict()}", flush=True)
 
 
 async def own_serf(g: Game, wanted: str | None) -> str | None:

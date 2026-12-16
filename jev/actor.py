@@ -18,7 +18,7 @@ import os
 import re
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -127,6 +127,34 @@ MODELS = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "cl
           "fable": "claude-fable-5-1"}
 
 
+def parse_settings(msg: str) -> tuple[str, str] | None:
+    """The owner's settings line ("@serf set effort high", "@serf use sonnet", "@serf set quick haiku", "@serf
+    settings") as (what, value), or None when the line is something else. jev/team.py sends one to every serf."""
+    text = re.sub(r"@\S+", "", msg).strip().lower()
+    if len(text) > 40:
+        return None
+    m = re.fullmatch(r"(?:set\s+)?(?:thinking\s+)?effort\s+(?:to\s+)?(low|medium|high|max)\W*", text)
+    if m:
+        return "effort", m.group(1)
+    m = re.fullmatch(r"(?:use|switch to|set\s+model(?:\s+to)?)\s+(opus|sonnet|haiku|fable)\W*", text)
+    if m:
+        return "model", m.group(1)
+    m = re.fullmatch(r"(?:use|set\s+quick(?:\s+model)?(?:\s+to)?)\s+(opus|sonnet|haiku|fable)\s+for\s+quick(?:\s+reads)?\W*|"
+                     r"set\s+quick\s+(?:model\s+)?(?:to\s+)?(opus|sonnet|haiku|fable)\W*", text)
+    if m:
+        return "quick", m.group(1) or m.group(2)
+    if re.fullmatch(r"(?:show\s+)?settings\W*", text):
+        return "show", ""
+    return None
+
+
+def names_serf(msg: str, name: str) -> bool:
+    """Whether a chat line names this serf: @name anywhere, or the name as its first word. A whole name only:
+    "@bob-serf" isn't "@bob-serf2", and "serf-2 do X" isn't for "serf"."""
+    n = re.escape(name)
+    return bool(re.search(rf"@{n}(?![\w-])", msg, re.I) or re.match(rf"^\W*{n}(?![\w-])", msg, re.I))
+
+
 STILL_AT = (120, 600)  # seconds into planning a player's order when it says it's still on it
 
 
@@ -176,6 +204,7 @@ class Actor(FastPaths):
         # A player's own app (g.you set) takes orders from that player only, unless shared: in multiplayer each player
         # brings their own serf on their own Claude login, and every app hears every line.
         self.share = False
+        self.team = None  # jev/team.py, when the app runs several serfs: it can hand a new order to an idle one
         self._told_not_mine: set[str] = set()
         self.last_said_t = 0.0
         self.metrics = {"orders": 0, "fast_path": 0, "plans": 0, "steps_ok": 0, "steps_failed": 0,
@@ -297,30 +326,24 @@ class Actor(FastPaths):
     async def _settings_command(self, msg: str) -> bool:
         """The owner's "@serf set effort high" / "@serf use sonnet" / "@serf settings": changed at once, no model
         call. False when the line is something else."""
-        text = re.sub(r"@\S+", "", msg).strip().lower()
-        if len(text) > 40:
+        s = parse_settings(msg)
+        if not s:
             return False
-        m = re.fullmatch(r"(?:set\s+)?(?:thinking\s+)?effort\s+(?:to\s+)?(low|medium|high|max)\W*", text)
-        if m and self.thinker:
-            self.thinker.effort = m.group(1)
-            await self.say(f"ok: {self.settings_words()}")
-            return True
-        m = re.fullmatch(r"(?:use|switch to|set\s+model(?:\s+to)?)\s+(opus|sonnet|haiku|fable)\W*", text)
-        if m:
-            self.set_model(MODELS[m.group(1)])
-            await self.say(f"ok: {self.settings_words()}")
-            return True
-        m = re.fullmatch(r"(?:use|set\s+quick(?:\s+model)?(?:\s+to)?)\s+(opus|sonnet|haiku|fable)\s+for\s+quick(?:\s+reads)?\W*|"
-                         r"set\s+quick\s+(?:model\s+)?(?:to\s+)?(opus|sonnet|haiku|fable)\W*", text)
-        if m:
-            self.jev.model = MODELS[m.group(1) or m.group(2)]
-            await self.say(f"ok: {self.settings_words()}")
-            return True
-        if re.fullmatch(r"(?:show\s+)?settings\W*", text):
+        what, value = s
+        if what == "effort":
+            if not self.thinker:
+                return False
+            self.thinker.effort = value
+        elif what == "model":
+            self.set_model(MODELS[value])
+        elif what == "quick":
+            self.jev.model = MODELS[value]
+        else:
             await self.say(f"{self.settings_words()}. Change: @serf set effort low|medium|high|max, @serf use "
                            "opus|sonnet|haiku")
             return True
-        return False
+        await self.say(f"ok: {self.settings_words()}")
+        return True
 
     async def say(self, text: str) -> None:
         self.last_said, self.last_said_t = text, time.time()
@@ -552,13 +575,16 @@ class Actor(FastPaths):
         speaker, msg = str(c.get("player") or "?"), str(c.get("message") or "")
         if speaker == self.name or not msg.strip():
             return
+        if c.get("_context"):  # several serfs (jev/team.py): a line another of them acts on, heard as context only
+            self._heard(speaker, msg)
+            return
         owner = getattr(self.g, "you", None)  # (stand-ins for the game in tests have none)
         mine = not owner or speaker == owner
         if msg.lstrip().startswith("!"):
             if mine:  # (another player's "!" is theirs and the server's to save)
                 await self._flag(speaker, msg.lstrip()[1:].strip())
             return
-        named = f"@{self.name}".lower() in msg.lower() or bool(re.match(rf"^\W*{re.escape(self.name)}\b", msg, re.I))
+        named = names_serf(msg, self.name)
         if not mine:
             # Someone else's line: context only, never a model call (each app would pay for every line in the game).
             self._heard(speaker, msg)
@@ -608,7 +634,15 @@ class Actor(FastPaths):
         if act == "reopen" and not (target and target.status in ended):
             act = "new_job"
         if act == "new_job":
-            await self._chat_order(c, speaker, msg, d, doing)
+            # several serfs (jev/team.py): a new order that reached this one only as the serf being talked with
+            # (@serf, no name) goes to a free one while this one is busy. One sent to it by name, or to all, stays.
+            other = self.team.free_other(self) if self.team and c.get("_why") == "focus" and self._busy() else None
+            if other:
+                self.log({"kind": "handed", "to": other.name, "msg": msg})
+                # the free serf answers for itself (this one's reader may have said "I'll do that next")
+                await other._chat_order(c, speaker, msg, replace(d, reply=f"{self.name}'s busy, I'll take that"), None)
+            else:
+                await self._chat_order(c, speaker, msg, d, doing)
         elif act == "add_to_queued":
             # more about the job they queued, not another job (live test: three lines about one build became three
             # orders, run one after another)
@@ -937,11 +971,16 @@ class Actor(FastPaths):
             doing = " ".join(str(x) for x in (job.get("op"), job.get("what")) if x) or "idle"
             if job.get("walking_to"):
                 doing += f", walking to {fmt_xy(job['walking_to'])}"
-            out.append(f"{a['name']}" + (f" ({a['owner']}'s)" if a.get("owner") else "") + f" at {fmt_xy(pos)}: "
-                       + doing + (f", {a['queued']} queued" if a.get("queued") else ""))
+            whose = ""
+            if a.get("owner"):  # several serfs of one player (jev/team.py): its siblings are the same player's
+                whose = (f" (also {a['owner']}'s, your fellow serf)" if a.get("owner") == getattr(self.g, "you", None)
+                         else f" ({a['owner']}'s)")
+            out.append(f"{a['name']}{whose} at {fmt_xy(pos)}: " + doing
+                       + (f", {a['queued']} queued" if a.get("queued") else ""))
         if not out:
             return ""
-        return ("\n\nOther serfs here (other players' teammates): " + "; ".join(out[:6]) + ". Don't build over, mine, "
+        return ("\n\nOther serfs here (other players' teammates, and your fellow serfs): " + "; ".join(out[:6])
+                + ". Don't build over, mine, "
                 "or take items from what they're working on; pick another spot or other chests if yours would cross "
                 "theirs, and say so.")
 

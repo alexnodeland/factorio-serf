@@ -2008,6 +2008,245 @@ def test_quickbelt_shape():
           [t for t in skip if not BELT_SHAPE.search(t)] + [t for t in keep if BELT_SHAPE.search(t)])
 
 
+def test_team_route():
+    """Several serfs of one player (jev/team.py): who acts on a chat line."""
+    from jev.team import Seat, route
+    now = 1000.0
+
+    def r(msg, seats, speaker="alex"):
+        return route(speaker, msg, "alex", seats, now)
+    two = [Seat("miner"), Seat("builder", touched=900.0)]
+    cases = [
+        ("one serf: everything goes to it", r("@serf mine iron", [Seat("serf")]), ({"serf"}, "only")),
+        ("@name: that serf", r("@miner mine 20 iron", two), ({"miner"}, "named")),
+        ("a name as the first word", r("miner, mine 20 iron", two), ({"miner"}, "named")),
+        ("a name inside a longer one is not that name",
+         r("@alex-serf2 mine iron", [Seat("alex-serf"), Seat("alex-serf2")]), ({"alex-serf2"}, "named")),
+        ("two names: both", r("@miner and @builder make gears", two), ({"miner", "builder"}, "named")),
+        ("@all: every serf", r("@all stop", two), ({"miner", "builder"}, "all")),
+        ("a settings line: every serf", r("@serf use sonnet", two), ({"miner", "builder"}, "settings")),
+        ("@serf: the one the player talked with last", r("@serf build a smelter", two), ({"builder"}, "focus")),
+        ("a follow-up without a name: the same one", r("stop", two), ({"builder"}, "focus")),
+        ("nobody talked with yet: the earliest serf", r("@serf hi", [Seat("miner"), Seat("builder")]),
+         ({"miner"}, "focus")),
+        ("a ping: the serf that asked for it",
+         r("[gps=1,2]", [Seat("miner", touched=990.0), Seat("builder", asked_ping=950.0)]),
+         ({"builder"}, "ping asked for")),
+        ("a ping nobody asked for lately: the one talked with",
+         r("[gps=1,2]", [Seat("miner", touched=990.0), Seat("builder", asked_ping=100.0)]), ({"miner"}, "focus")),
+        ("away serfs aren't picked", r("@serf mine", [Seat("miner", away=True, touched=999.0), Seat("builder")]),
+         ({"builder"}, "focus")),
+        ("one of the player's own serfs talking: nobody acts", r("@miner hand me coal", two, speaker="builder"),
+         (set(), "sibling")),
+        ("another player: every serf applies its own rules", r("@miner help me", two, speaker="spam"),
+         ({"miner", "builder"}, "other player")),
+        ("with several, @serf means any of them, even with one called serf",
+         r("@serf build", [Seat("serf"), Seat("miner", touched=990.0)]), ({"miner"}, "focus")),
+    ]
+    bad = [(name, got, want) for name, got, want in cases if got != want]
+    check("team route: names, @all, settings, the serf talked with, pings, siblings, other players", not bad, bad)
+
+
+def test_team_names_and_settings():
+    from jev.actor import names_serf, parse_settings
+    from jev.game import serf_name
+    names = [names_serf("@bob-serf go", "bob-serf"), not names_serf("@bob-serf2 go", "bob-serf"),
+             not names_serf("serf-2 do x", "serf"), names_serf("serf, mine iron", "serf"),
+             names_serf("hey @Miner!", "miner"), not names_serf("@miners", "miner")]
+    check("names_serf: whole names only (@bob-serf isn't @bob-serf2)", all(names), names)
+    sets = [parse_settings("@serf use sonnet"), parse_settings("@miner set effort high"),
+            parse_settings("@serf set quick haiku"), parse_settings("@serf settings"), parse_settings("@serf mine iron")]
+    check("parse_settings: model, effort, quick model, show; an order isn't a setting",
+          sets == [("model", "sonnet"), ("effort", "high"), ("quick", "haiku"), ("show", ""), None], sets)
+    got = [serf_name(None, "alex", {"serf"}), serf_name(None, "alex", {"serf", "alex-serf"}),
+           serf_name("miner", "alex", {"miner"})]
+    check("serf_name: a second unnamed serf doesn't get a name the player's first one has",
+          got == ["alex-serf", "alex-serf2", "miner"], got)
+
+
+def test_hub_hands_out():
+    """game.Hub: one poll, handed out to each serf of the app."""
+    import asyncio as _a
+    import logging
+    from jev.game import Hub
+
+    async def run():
+        hub = Hub(crew=None)
+        a, b = hub.view("a"), hub.view("b")
+        hub.route = lambda c: ({"a"}, "named")
+        fut = _a.get_running_loop().create_future()
+        a._waiters[7] = fut
+        hub.take({"tick": 42, "players": 2, "results": {"a": [{"id": 7, "data": {"ok": True}}], "b": [{"id": 8}],
+                                                         "zed": [{"id": 9}]},
+                  "events": [{"type": "add", "name": "x"}, {"type": "learn"}, {"type": "left", "agent": "b"},
+                             {"type": "research_finished"}, {"type": "removed", "agent": "a"}],
+                  "chat": [{"player": "alex", "message": "@a hi"}]})
+
+        def drain(q):
+            out = []
+            while not q.empty():
+                out.append(q.get_nowait())
+            return out
+        ea, eb = [e["type"] for e in drain(a.events)], [e["type"] for e in drain(b.events)]
+        ca, cb = drain(a.chat), drain(b.chat)
+        return (fut.done() and fut.result().get("ok") is True, 8 in b._results and 9 not in a._results,
+                [e["name"] for e in drain(hub.adds)] == ["x"], ea == ["learn", "research_finished", "removed"],
+                eb == ["left", "research_finished"], [e["agent"] for e in drain(hub.removed)] == ["a"],
+                ca[0].get("_why") == "named" and cb[0].get("_context") is True, a.tick == b.tick == 42,
+                learn_skips_away(hub, a, b))
+
+    def learn_skips_away(hub, a, b):
+        a.away = True
+        hub.take({"events": [{"type": "learn"}]})
+        ok = a.events.empty() and b.events.get_nowait()["type"] == "learn"
+        a.away = False
+
+        def broken(c):
+            raise KeyError("bug")
+        hub.route = broken  # a routing bug: the line still reaches a serf, and the poll goes on
+        logging.getLogger("jev.game").setLevel(logging.CRITICAL)
+        hub.take({"chat": [{"player": "alex", "message": "hi"}]})
+        logging.getLogger("jev.game").setLevel(logging.WARNING)
+        return ok and a.chat.get_nowait().get("_why") == "fallback" and b.chat.get_nowait().get("_context") is True
+
+    got = _a.run(run())
+    check("hub: results and events to their serf, adds and removals to the team, a design learned once, chat as "
+          "routed (the rest as context)", all(got), got)
+
+
+def test_team_hands_new_order_to_free_serf():
+    """A busy serf hands a new order that didn't name it to a free one; a context line is heard, never an order."""
+    import asyncio as _a
+    import tempfile
+    from types import SimpleNamespace
+    from jev.actor import Actor, Order
+    from jev.chat_reader import ChatDecision
+    from jev.team import Team
+
+    class G:
+        away, empty, you, surface = False, False, "alex", None
+
+        def __init__(self, name):
+            self.name, self.said = name, []
+
+        async def call(self, op, timeout=30, **kw):
+            return {}
+
+        async def cancel(self, reason="", job=None):
+            pass
+
+        async def say(self, text):
+            self.said.append(text)
+
+    async def run():
+        team = Team(SimpleNamespace(route=None, you="alex"), None, Path(tempfile.mkdtemp()))
+        a = Actor(G("miner"), None, Path(tempfile.mkdtemp()), "miner", think=False)
+        b = Actor(G("builder"), None, Path(tempfile.mkdtemp()), "builder", think=False)
+        for x in (a, b):
+            x.team = team
+            team.actors[x.name] = x
+
+        async def new_job(speaker, msg, explicit, assigned=False):
+            return ChatDecision(True, "new_job", None, "plan", False, "on it", "test")
+        a._read_chat = b._read_chat = new_job
+        busy = Order(1, "mine iron", "alex", "plan", [])
+        busy.status = "working"
+        a.orders.append(busy)
+        a.current = busy
+        a.next_id = 2
+        await a._on_chat({"player": "alex", "message": "@serf build a smelter", "_why": "focus"})
+        handed = [o.text for o in b.orders] == ["@serf build a smelter"] and len(a.orders) == 1
+        answered = b.g.said[-1:] == ["miner's busy, I'll take that"] and not a.g.said
+        await a._on_chat({"player": "alex", "message": "@miner and then a second drill", "_why": "named"})
+        kept = len(a.orders) == 2 and len(b.orders) == 1  # named for the busy one: it queues there
+        await a._on_chat({"player": "alex", "message": "@all make gears", "_why": "all"})
+        to_all = len(a.orders) == 3 and len(b.orders) == 1  # everyone got it: the busy one keeps its own copy
+        await b._on_chat({"player": "alex", "message": "@miner mine copper", "_context": True})
+        heard = len(b.orders) == 1 and any(t == "@miner mine copper" for _, _, t in b.heard)
+        return handed, answered, kept, to_all, heard
+    got = _a.run(run())
+    check("team: a busy serf hands a new @serf order to a free one (which answers for itself), keeps one named for "
+          "it or sent to all, and a context line is only heard", all(got), got)
+
+
+def test_team_run_wiring():
+    """jev/team.py against a fake game: it takes over the player's serfs already in the world, a /serf add brings in
+    another with a free name, /serf remove stops one, and Ctrl-C stops the rest."""
+    import asyncio as _a
+    import logging
+    import tempfile
+    from jev.game import Hub
+    from jev.team import Team
+
+    class Crew:
+        def __init__(self):
+            self.agents = [{"name": "alex-serf", "client": "p2"}, {"name": "serf", "client": "p1"}]
+            self.said, self.spawned, self.told, self.fail = [], [], [], False
+
+        async def call(self, op, timeout=30, **kw):
+            if op == "poll":
+                return {"you": "alex", "client": "p2", "tick": 1}
+            if op == "list":
+                return {"agents": self.agents}
+            if op == "spawn":
+                self.spawned.append(kw.get("name"))
+                if not any(a["name"] == kw.get("name") for a in self.agents):
+                    self.agents.append({"name": kw.get("name"), "client": "p2"})
+                return {}
+            if op == "say":
+                self.said.append((kw.get("agent"), kw.get("text")))
+            if op == "tell":
+                self.told.append(kw.get("text"))
+            if op == "recipes":
+                if self.fail:
+                    raise TimeoutError("no answer")
+                return {"recipes": {}}
+            if op == "query":
+                return {"items": []}
+            return {}
+
+    async def run():
+        crew = Crew()
+        hub = Hub(crew)
+        await hub.start()
+        from types import SimpleNamespace
+        team = Team(hub, SimpleNamespace(model="claude-sonnet-5-5"), Path(tempfile.mkdtemp()), think=False)
+        stop = _a.Event()
+        task = _a.create_task(team.run(stop))
+        for _ in range(50):
+            await _a.sleep(0.01)
+        took_over = list(team.actors) == ["alex-serf"]
+        hub.take({"events": [{"type": "add", "player": "alex", "position": [0, 0], "surface": "nauvis"}]})
+        for _ in range(50):
+            await _a.sleep(0.01)
+        added = list(team.actors) == ["alex-serf", "alex-serf2"]  # "serf" is the other player's, "alex-serf" ours
+        greet = next((t for n, t in crew.said if n == "alex-serf2"), "")
+        multi = "@alex-serf2 for me" in greet and "@all" in greet
+        hub.take({"events": [{"type": "removed", "agent": "alex-serf", "by": "alex"}]})
+        for _ in range(50):
+            await _a.sleep(0.01)
+        removed = list(team.actors) == ["alex-serf2"] and [g.name for g in hub.views] == ["alex-serf2"]
+        crew.fail = True
+        logging.getLogger("jev.team").setLevel(logging.CRITICAL)  # (the failure is logged; it's the point here)
+        hub.take({"events": [{"type": "add", "player": "alex", "name": "digger"}]})
+        for _ in range(50):
+            await _a.sleep(0.01)
+        failed = (list(team.actors) == ["alex-serf2"] and [g.name for g in hub.views] == ["alex-serf2"]
+                  and any("digger" in t for t in crew.told))
+        crew.fail = False
+        hub.take({"events": [{"type": "add", "player": "alex", "name": "digger"}]})
+        for _ in range(50):
+            await _a.sleep(0.01)
+        again = list(team.actors) == ["alex-serf2", "digger"]
+        stop.set()
+        await _a.wait_for(task, 5)
+        await hub.stop()
+        return took_over, added, multi, removed, failed, again
+    got = _a.run(run())
+    check("team run: takes over the player's serf, /serf add brings in alex-serf2 (greeted with @name/@serf/@all), "
+          "/serf remove stops one, a failed add is told and the next works, Ctrl-C the rest", all(got), got)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
