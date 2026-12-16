@@ -99,10 +99,19 @@ from taking over each other, and the server can cap how many each player has (mo
 to the one you're talking with (a new order goes to a free one if that one is busy), and `@all ...` to all of them.
 `/serf remove miner` sends one away.
 
+**Serfs talk to each other:** your serfs see each other (each one's profile, what it's doing and its queue) and can
+message each other: tell one something, ask it something, or ask it to do a job. A job one serf asks of another goes
+in that serf's queue after your own orders and Todo tasks, and the one that asked hears how it ended. Every message
+shows in chat (`builder → miner (work): bring 50 iron plates to the chest at ...`). `@serf messaging off` stops it
+(`@serf messaging own` turns it back on; it's kept for every world), and `@miner cancel #3` drops one order from a
+serf's queue, a fellow serf's request or not. Limits keep it from running up your usage: a serf working on another's
+request can't pass work on, each serf sends at most a few messages every ten minutes, and only a few requests can be
+open at once. Other players' serfs can't be messaged: the mod passes only players' lines to apps.
+
 **Profiles** give a serf a role: instructions its planner reads alongside its own, like a system prompt. A profile
 shapes how a serf plans and what it favours; it never makes one turn down an order. Four are built in: `builder`,
 `miner`, `defender` (turrets, walls, ammo and the research behind them) and `ops` (looks at the whole base, finds what
-holds it back, and says which serf should fix what). A serf named like a profile starts with
+holds it back, and hands each fix to the serf that suits it). A serf named like a profile starts with
 it (`/serf add defender`), and each keeps the profile you gave it when you restart the app.
 
 | | in chat |
