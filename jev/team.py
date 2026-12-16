@@ -9,8 +9,9 @@ Who acts on a chat line (`route`):
 - a settings line (`@serf use sonnet`, `@serf set effort low`): every serf;
 - a map ping: the serf that just asked for one, else as below;
 - anything else from the owner (`@serf ...`, a follow-up, a stop): the serf they're talking with, the one they named
-  or that spoke last. It reads the line once (one model call, not one per serf). When the line is a new order and
-  that serf is busy, a free serf takes it (Actor._on_chat asks `free_other`); with none free it queues there;
+  or that spoke last, so a bare "stop" goes to whichever serf spoke last (name the serf, or say "@all stop"). It
+  reads the line once (one model call, not one per serf). When the line is a new order and that serf is busy, a
+  free serf takes it (Actor._on_chat asks `free_other`); with none free it queues there;
 - one of the player's own serfs talking: context for the others, never an order or a reply;
 - another player: every serf, which applies its own rules (orders only from its owner unless --share).
 The serfs that don't act on a line still hear it, as context.
@@ -18,6 +19,7 @@ The serfs that don't act on a line still hear it, as context.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from dataclasses import dataclass
@@ -26,6 +28,8 @@ from pathlib import Path
 from .actor import MODELS, PING, Actor, names_serf, parse_settings
 from .game import Game, Hub, serf_name
 from .rcon import GameError
+
+log = logging.getLogger(__name__)
 
 PING_FOR = 300  # seconds a serf's "ping where you want it" waits for the ping (the actor's own window)
 
@@ -81,6 +85,7 @@ class Team:
         self.wanted, self.note = wanted, note
         self.actors: dict[str, Actor] = {}  # in the order they came in
         self.touched: dict[str, float] = {}
+        self.away: dict[str, tuple[Game, asyncio.Task]] = {}  # serfs sent off, waiting for /serf join
         self._tasks: list[asyncio.Task] = []
         hub.route = self._route
 
@@ -89,14 +94,14 @@ class Team:
         return [Seat(n, busy(a), bool(a.g.away), max(self.touched.get(n, 0.0), a.last_said_t or 0.0),
                      a.asked_ping[0] if a.asked_ping else 0.0) for n, a in self.actors.items()]
 
-    def _route(self, c: dict) -> set[str]:
+    def _route(self, c: dict) -> tuple[set[str], str]:
         speaker, msg = str(c.get("player") or "?"), str(c.get("message") or "")
         acting, why = route(speaker, msg, self.hub.you, self.seats(), time.time())
         if why in ("named", "focus", "ping asked for"):
             now = time.time()
             for n in acting:
                 self.touched[n] = now
-        return acting
+        return acting, why
 
     def free_other(self, a: Actor) -> Actor | None:
         """Another serf with nothing to do, for a new order `a` can't start now (the earliest such serf)."""
@@ -110,7 +115,7 @@ class Team:
     async def run(self, stop: asyncio.Event) -> None:
         for agent in await self.hub.owned():  # serfs this player already has in the world: taken over
             if not self.wanted or agent.get("name") == self.wanted:
-                await self.add(agent["name"])
+                await self._add_safely(agent["name"])
         if not self.actors:
             self._waiting()
         self._tasks += [asyncio.create_task(self._adds()), asyncio.create_task(self._removals())]
@@ -132,20 +137,43 @@ class Team:
         """A player's /serf add (the mod only sends one while they're under the server's cap)."""
         while True:
             ev = await self.hub.adds.get()
-            asked = ev.get("name")
-            model = asked if asked in MODELS else None  # "/serf add sonnet": a serf on that model
-            if model:
-                asked = None
-            if asked and asked in self.actors:
-                await self._tell(f"[serf] {asked} is already here.")
-                continue
             try:
-                taken = await self.hub.taken()
-            except Exception:  # noqa: BLE001
-                taken = set(self.actors)
-            first = self.wanted if not self.actors else None
-            name = serf_name(asked or first, self.hub.you or ev.get("player") or "", taken)
-            await self.add(name, ev, model)
+                await self._add_from(ev)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001  (one failed add must not stop the next)
+                log.exception("/serf add failed")
+                await self._tell(f"[serf] Couldn't bring in a serf: {e!r}")
+
+    async def _add_from(self, ev: dict) -> None:
+        asked = ev.get("name")
+        model = asked if asked in MODELS else None  # "/serf add sonnet": a serf on that model
+        if model:
+            asked = None
+        if asked and (asked in self.actors or asked in self.away):
+            await self._tell(f"[serf] {asked} is already here.")
+            return
+        try:
+            taken = await self.hub.taken()
+        except Exception:  # noqa: BLE001
+            taken = set(self.actors)
+        first = self.wanted if not self.actors else None
+        name = serf_name(asked or first, self.hub.you or ev.get("player") or "", taken)
+        await self._add_safely(name, ev, model)
+
+    async def _add_safely(self, name: str, ev: dict | None = None, model: str | None = None) -> Actor | None:
+        """add, and when anything fails the view goes and the player is told (a timeout, a planner that won't start)."""
+        try:
+            return await self.add(name, ev, model)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.exception("bringing in %s failed", name)
+            if name not in self.actors and name not in self.away:
+                for g in [g for g in self.hub.views if g.name == name]:
+                    self.hub.drop(g)
+            await self._tell(f"[serf] Couldn't bring in {name}: {e!r}")
+            return None
 
     async def add(self, name: str, ev: dict | None = None, model: str | None = None) -> Actor | None:
         g = self.hub.view(name)
@@ -160,7 +188,7 @@ class Team:
             return None
         if g.away:  # sent away in an earlier session: it stays away until a player calls it back
             print(f"{name} is away (a player sent it off); waiting for /serf join {name}", flush=True)
-            self._tasks.append(asyncio.create_task(self._when_back(g, model)))
+            self.away[name] = (g, asyncio.create_task(self._when_back(g, model)))
             return None
         return await self._start(g, model)
 
@@ -169,7 +197,15 @@ class Team:
             ev = await g.events.get()
             if ev.get("agent") == g.name and ev.get("type") == "joined":
                 g.away = False
-                await self._start(g, model)
+                self.away.pop(g.name, None)
+                try:
+                    await self._start(g, model)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    log.exception("starting %s failed", g.name)
+                    self.hub.drop(g)
+                    await self._tell(f"[serf] {g.name} couldn't start: {e!r}")
                 return
 
     async def _start(self, g: Game, model: str | None) -> Actor:
@@ -199,16 +235,27 @@ class Team:
         """/serf remove: the mod has taken the character away; its actor stops."""
         while True:
             ev = await self.hub.removed.get()
-            a = self.actors.pop(ev.get("agent"), None)
-            if not a:
-                continue
-            await a.stop()
-            self.hub.drop(a.g)
-            print(f"{a.name} was removed by {ev.get('by') or 'a player'}.", flush=True)
-            if not self.actors:
-                self._waiting()
+            name = ev.get("agent")
+            try:
+                waiting = self.away.pop(name, None)
+                if waiting:  # removed while away: it never started
+                    waiting[1].cancel()
+                    self.hub.drop(waiting[0])
+                a = self.actors.pop(name, None)
+                if a:
+                    self.hub.drop(a.g)
+                    await a.stop()
+                if a or waiting:
+                    print(f"{name} was removed by {ev.get('by') or 'a player'}.", flush=True)
+                    if not self.actors and not self.away:
+                        self._waiting()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("stopping %s failed", name)
 
     async def stop(self) -> None:
+        self._tasks += [t for _, t in self.away.values()]
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:

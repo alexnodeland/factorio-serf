@@ -18,7 +18,7 @@ import os
 import re
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -634,13 +634,13 @@ class Actor(FastPaths):
         if act == "reopen" and not (target and target.status in ended):
             act = "new_job"
         if act == "new_job":
-            # several serfs: an order not named for this one goes to one that's free while this one is busy (with
-            # several, "@serf" means any of them, even for a serf called "serf")
-            by_name = named and self.name.lower() != "serf"
-            other = self.team.free_other(self) if self.team and not by_name and self._busy() else None
+            # several serfs (jev/team.py): a new order that reached this one only as the serf being talked with
+            # (@serf, no name) goes to a free one while this one is busy. One sent to it by name, or to all, stays.
+            other = self.team.free_other(self) if self.team and c.get("_why") == "focus" and self._busy() else None
             if other:
                 self.log({"kind": "handed", "to": other.name, "msg": msg})
-                await other._chat_order(c, speaker, msg, d, None)
+                # the free serf answers for itself (this one's reader may have said "I'll do that next")
+                await other._chat_order(c, speaker, msg, replace(d, reply=f"{self.name}'s busy, I'll take that"), None)
             else:
                 await self._chat_order(c, speaker, msg, d, doing)
         elif act == "add_to_queued":

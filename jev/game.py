@@ -319,8 +319,10 @@ class Hub:
         self.views: list[Game] = []
         self.adds: asyncio.Queue = asyncio.Queue()
         self.removed: asyncio.Queue = asyncio.Queue()
-        # chat line -> names of the serfs that act on it (None: every serf acts on every line)
-        self.route: Callable[[dict], set[str]] | None = None
+        # chat line -> (names of the serfs that act on it, why); None: every serf acts on every line. Each acting
+        # serf gets the line with the reason as `_why` (a serf hands a new order on only when the line reached it as
+        # "focus": an order to everyone or to it by name stays where it was sent).
+        self.route: Callable[[dict], tuple[set[str], str]] | None = None
         self.you: str | None = None
         self.client: str | None = None
         self.tick, self.players, self.empty, self.last_poll = 0, None, False, 0.0
@@ -372,6 +374,9 @@ class Hub:
             except (GameError, RconError, asyncio.TimeoutError) as e:
                 log.warning("poll failed: %r", e)
                 await asyncio.sleep(1)
+            except Exception:  # noqa: BLE001  (the only poll loop: a bug in handing out must not end it)
+                log.exception("handing out a poll failed")
+                await asyncio.sleep(1)
             await asyncio.sleep(5.0 if self.empty else self.poll_secs)
 
     def take(self, d: dict) -> None:
@@ -393,8 +398,9 @@ class Hub:
                 self.adds.put_nowait(ev)
                 continue
             if kind == "learn":  # Teach serf: one serf learns it for all (designs go to the shared library)
-                if views:
-                    views[0].events.put_nowait(ev)
+                here = [g for g in views if not g.away] or views  # (an away serf only waits to be called back)
+                if here:
+                    here[0].events.put_nowait(ev)
                 continue
             if kind == "removed" and any(g.name == agent for g in views):
                 self.removed.put_nowait(ev)
@@ -402,6 +408,15 @@ class Hub:
                 if not agent or g.name == agent:
                     g.events.put_nowait(ev)
         for c in d.get("chat") or []:
-            acting = self.route(c) if self.route else None
+            acting, why = None, ""
+            if self.route:
+                try:
+                    acting, why = self.route(c)
+                except Exception:  # noqa: BLE001  (a routing bug: the first serf acts, so the line isn't lost)
+                    log.exception("routing a chat line failed")
+                    acting, why = {views[0].name} if views else set(), "fallback"
             for g in views:
-                g.chat.put_nowait(c if acting is None or g.name in acting else {**c, "_context": True})
+                if acting is None:
+                    g.chat.put_nowait(c)
+                else:
+                    g.chat.put_nowait({**c, "_why": why} if g.name in acting else {**c, "_context": True})

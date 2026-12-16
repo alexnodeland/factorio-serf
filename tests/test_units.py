@@ -2067,12 +2067,13 @@ def test_team_names_and_settings():
 def test_hub_hands_out():
     """game.Hub: one poll, handed out to each serf of the app."""
     import asyncio as _a
+    import logging
     from jev.game import Hub
 
     async def run():
         hub = Hub(crew=None)
         a, b = hub.view("a"), hub.view("b")
-        hub.route = lambda c: {"a"}
+        hub.route = lambda c: ({"a"}, "named")
         fut = _a.get_running_loop().create_future()
         a._waiters[7] = fut
         hub.take({"tick": 42, "players": 2, "results": {"a": [{"id": 7, "data": {"ok": True}}], "b": [{"id": 8}],
@@ -2091,7 +2092,23 @@ def test_hub_hands_out():
         return (fut.done() and fut.result().get("ok") is True, 8 in b._results and 9 not in a._results,
                 [e["name"] for e in drain(hub.adds)] == ["x"], ea == ["learn", "research_finished", "removed"],
                 eb == ["left", "research_finished"], [e["agent"] for e in drain(hub.removed)] == ["a"],
-                not ca[0].get("_context") and cb[0].get("_context") is True, a.tick == b.tick == 42)
+                ca[0].get("_why") == "named" and cb[0].get("_context") is True, a.tick == b.tick == 42,
+                learn_skips_away(hub, a, b))
+
+    def learn_skips_away(hub, a, b):
+        a.away = True
+        hub.take({"events": [{"type": "learn"}]})
+        ok = a.events.empty() and b.events.get_nowait()["type"] == "learn"
+        a.away = False
+
+        def broken(c):
+            raise KeyError("bug")
+        hub.route = broken  # a routing bug: the line still reaches a serf, and the poll goes on
+        logging.getLogger("jev.game").setLevel(logging.CRITICAL)
+        hub.take({"chat": [{"player": "alex", "message": "hi"}]})
+        logging.getLogger("jev.game").setLevel(logging.WARNING)
+        return ok and a.chat.get_nowait().get("_why") == "fallback" and b.chat.get_nowait().get("_context") is True
+
     got = _a.run(run())
     check("hub: results and events to their serf, adds and removals to the team, a design learned once, chat as "
           "routed (the rest as context)", all(got), got)
@@ -2137,22 +2154,26 @@ def test_team_hands_new_order_to_free_serf():
         a.orders.append(busy)
         a.current = busy
         a.next_id = 2
-        await a._on_chat({"player": "alex", "message": "@serf build a smelter"})
+        await a._on_chat({"player": "alex", "message": "@serf build a smelter", "_why": "focus"})
         handed = [o.text for o in b.orders] == ["@serf build a smelter"] and len(a.orders) == 1
-        await a._on_chat({"player": "alex", "message": "@miner and then a second drill"})
+        answered = b.g.said[-1:] == ["miner's busy, I'll take that"] and not a.g.said
+        await a._on_chat({"player": "alex", "message": "@miner and then a second drill", "_why": "named"})
         kept = len(a.orders) == 2 and len(b.orders) == 1  # named for the busy one: it queues there
+        await a._on_chat({"player": "alex", "message": "@all make gears", "_why": "all"})
+        to_all = len(a.orders) == 3 and len(b.orders) == 1  # everyone got it: the busy one keeps its own copy
         await b._on_chat({"player": "alex", "message": "@miner mine copper", "_context": True})
         heard = len(b.orders) == 1 and any(t == "@miner mine copper" for _, _, t in b.heard)
-        return handed, kept, heard
+        return handed, answered, kept, to_all, heard
     got = _a.run(run())
-    check("team: a busy serf hands a new @serf order to a free one, keeps one named for it, and a context line is "
-          "only heard", all(got), got)
+    check("team: a busy serf hands a new @serf order to a free one (which answers for itself), keeps one named for "
+          "it or sent to all, and a context line is only heard", all(got), got)
 
 
 def test_team_run_wiring():
     """jev/team.py against a fake game: it takes over the player's serfs already in the world, a /serf add brings in
     another with a free name, /serf remove stops one, and Ctrl-C stops the rest."""
     import asyncio as _a
+    import logging
     import tempfile
     from jev.game import Hub
     from jev.team import Team
@@ -2160,7 +2181,7 @@ def test_team_run_wiring():
     class Crew:
         def __init__(self):
             self.agents = [{"name": "alex-serf", "client": "p2"}, {"name": "serf", "client": "p1"}]
-            self.said, self.spawned = [], []
+            self.said, self.spawned, self.told, self.fail = [], [], [], False
 
         async def call(self, op, timeout=30, **kw):
             if op == "poll":
@@ -2174,7 +2195,11 @@ def test_team_run_wiring():
                 return {}
             if op == "say":
                 self.said.append((kw.get("agent"), kw.get("text")))
+            if op == "tell":
+                self.told.append(kw.get("text"))
             if op == "recipes":
+                if self.fail:
+                    raise TimeoutError("no answer")
                 return {"recipes": {}}
             if op == "query":
                 return {"items": []}
@@ -2201,13 +2226,25 @@ def test_team_run_wiring():
         for _ in range(50):
             await _a.sleep(0.01)
         removed = list(team.actors) == ["alex-serf2"] and [g.name for g in hub.views] == ["alex-serf2"]
+        crew.fail = True
+        logging.getLogger("jev.team").setLevel(logging.CRITICAL)  # (the failure is logged; it's the point here)
+        hub.take({"events": [{"type": "add", "player": "alex", "name": "digger"}]})
+        for _ in range(50):
+            await _a.sleep(0.01)
+        failed = (list(team.actors) == ["alex-serf2"] and [g.name for g in hub.views] == ["alex-serf2"]
+                  and any("digger" in t for t in crew.told))
+        crew.fail = False
+        hub.take({"events": [{"type": "add", "player": "alex", "name": "digger"}]})
+        for _ in range(50):
+            await _a.sleep(0.01)
+        again = list(team.actors) == ["alex-serf2", "digger"]
         stop.set()
         await _a.wait_for(task, 5)
         await hub.stop()
-        return took_over, added, multi, removed
+        return took_over, added, multi, removed, failed, again
     got = _a.run(run())
     check("team run: takes over the player's serf, /serf add brings in alex-serf2 (greeted with @name/@serf/@all), "
-          "/serf remove stops one, Ctrl-C the rest", all(got), got)
+          "/serf remove stops one, a failed add is told and the next works, Ctrl-C the rest", all(got), got)
 
 
 if __name__ == "__main__":
