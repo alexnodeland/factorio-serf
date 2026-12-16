@@ -340,10 +340,11 @@ class Actor(FastPaths):
         """The serfs this app runs: the team's, or just this one."""
         return list(self.team.actors.values()) if self.team else [self]
 
-    def _profiles_words(self) -> str:
+    def _profiles_lines(self) -> list[str]:
+        """The profiles, for chat: one line each (name, who has it, summary), or the names alone when there are many."""
         ps = profiles.all_profiles()
         if not ps:
-            return "no profiles yet: @serf profile new <name>: <instructions> makes one"
+            return ["no profiles yet: @serf profile new <name>: <instructions> makes one"]
         who: dict[str, list[str]] = {}
         for a in self._crew():
             if a.profile:
@@ -351,12 +352,11 @@ class Actor(FastPaths):
 
         def label(n: str, p: profiles.Profile) -> str:
             return n + (" (yours)" if p.custom else "") + (f" [{', '.join(who[n])}]" if n in who else "")
-        tail = ". @<serf> profile <name> sets one"
-        text = "profiles: " + "; ".join(f"{label(n, p)}: {p.summary}" for n, p in ps.items()) + tail
-        if len(text) > 480:  # (one chat line: the names, and how to read one)
-            text = ("profiles: " + ", ".join(label(n, p) for n, p in ps.items())
-                    + ". @serf profile show <name> reads one")
-        return text
+        if len(ps) > 8:
+            return ["profiles: " + ", ".join(label(n, p) for n, p in ps.items())
+                    + ". @serf profile show <name> reads one; @<serf> profile <name> sets one"]
+        return (["profiles (@<serf> profile <name> sets one):"]
+                + [f"- {label(n, p)}: {p.summary}"[:480] for n, p in ps.items()])
 
     async def _profile_command(self, msg: str) -> bool:
         """The owner's profile line ("@miner profile builder", "@serf profiles", "@serf profile new guard: ..."):
@@ -368,7 +368,8 @@ class Actor(FastPaths):
         if op == "usage":
             await self.say(profiles.USAGE)
         elif op == "list":
-            await self.say(self._profiles_words())
+            for line in self._profiles_lines():
+                await self.say(line)
         elif op == "show":
             await self.say(f"my profile: {self.profile.name} ({self.profile.summary})" if self.profile else
                            "no profile: I take any job as it comes. @serf profiles lists them")
@@ -415,8 +416,9 @@ class Actor(FastPaths):
                 users = [a for a in self._crew() if a.profile and a.profile.name == name]
                 for a in users:
                     a.set_profile(back)
-                note = (f"; {', '.join(a.name for a in users)} " + ("now use the built-in one" if back else
-                                                                     "now have no profile")) if users else ""
+                one = len(users) == 1
+                note = (f"; {', '.join(a.name for a in users)} now " + (("uses" if one else "use") + " the built-in one"
+                        if back else ("has" if one else "have") + " no profile")) if users else ""
                 await self.say(f"deleted your profile {name}" + (" (the built-in one is back)" if back else "") + note)
         return True
 
@@ -855,6 +857,8 @@ class Actor(FastPaths):
                      "players_online": getattr(self.g, "players", None), "my_last_line": self.last_said,
                      "seconds_since_my_last_line": round(now - self.last_said_t) if self.last_said else None,
                      "recent_chat": [f"{now - t:.0f}s ago {who}: {text[:200]}" for t, who, text in self.heard[-12:]]}
+        if getattr(self, "profile", None):  # (its role: how it works, not which lines are for it)
+            sit["my_profile"] = f"{self.profile.name}: {self.profile.summary}"
         if assigned:
             sit["assigned"] = ("given through the Todo List or by a project, not said in chat: it is a new_job; pick "
                                "its playbook and multi")

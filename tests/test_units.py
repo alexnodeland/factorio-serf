@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT))
 # profiles (jev/profiles.py) live in a scratch folder here, never the player's ~/.config
 import os as _os  # noqa: E402
 import tempfile as _tempfile  # noqa: E402
-_os.environ["FACTORIO_SERF_PROFILES"] = _tempfile.mkdtemp(prefix="serf-profiles-")
+_os.environ["FACTORIO_SERF_CONFIG"] = _tempfile.mkdtemp(prefix="serf-config-")
 
 from jev.decide import failure_facts  # noqa: E402
 from jev.lint import lint  # noqa: E402
@@ -2255,6 +2255,50 @@ def test_team_run_wiring():
           "/serf remove stops one, a failed add is told and the next works, Ctrl-C the rest", all(got), got)
 
 
+def test_team_takeover_greeting():
+    """Taking over two serfs at start: the first one's greeting already speaks for several (not "talk to me with
+    @serf", live test 2026-12-16)."""
+    import asyncio as _a
+    import tempfile
+    from types import SimpleNamespace
+    from jev.game import Hub
+    from jev.team import Team
+
+    class Crew:
+        def __init__(self):
+            self.said = []
+
+        async def call(self, op, timeout=30, **kw):
+            if op == "poll":
+                return {"you": "alex", "client": "p2", "tick": 1}
+            if op == "list":
+                return {"agents": [{"name": "dig", "client": "p2"}, {"name": "build", "client": "p2"}]}
+            if op == "say":
+                self.said.append((kw.get("agent"), kw.get("text")))
+            if op == "recipes":
+                return {"recipes": {}}
+            if op == "query":
+                return {"items": []}
+            return {}
+
+    async def run():
+        crew = Crew()
+        hub = Hub(crew)
+        await hub.start()
+        team = Team(hub, SimpleNamespace(model="claude-sonnet-5-5"), Path(tempfile.mkdtemp()), think=False)
+        stop = _a.Event()
+        task = _a.create_task(team.run(stop))
+        for _ in range(50):
+            await _a.sleep(0.01)
+        stop.set()
+        await _a.wait_for(task, 5)
+        await hub.stop()
+        return {n: t for n, t in crew.said}
+    said = _a.run(run())
+    check("team takeover: with two serfs taken over, both greet as one of several",
+          set(said) == {"dig", "build"} and all("@all for all of us" in t for t in said.values()), said)
+
+
 def test_profile_commands_parse():
     from jev.profiles import parse_command as p
     cases = [
@@ -2283,12 +2327,14 @@ def test_profile_store():
     import os
     import tempfile
     from jev import profiles as pr
-    old = os.environ["FACTORIO_SERF_PROFILES"]
-    os.environ["FACTORIO_SERF_PROFILES"] = d = tempfile.mkdtemp()
+    old = os.environ["FACTORIO_SERF_CONFIG"]
+    os.environ["FACTORIO_SERF_CONFIG"] = c = tempfile.mkdtemp()
+    d = os.path.join(c, "profiles")
     try:
         builtin_files = sorted(x.name for x in pr.BUILTIN.glob("*.md"))
         names = list(pr.all_profiles())
-        r1 = names == ["builder", "defender", "miner"] and all(p.summary and p.text for p in pr.all_profiles().values())
+        r1 = (names == ["builder", "defender", "miner", "ops"]
+              and all(p.summary and p.text for p in pr.all_profiles().values()))
         g = pr.save("guard", "Keep the turrets on the north wall fed. Walls first.")
         r2 = g.custom and g.summary == "Keep the turrets on the north wall fed." and not g.builtin
         mine = pr.save("builder", "Only ever build with blue belts.")
@@ -2299,12 +2345,12 @@ def test_profile_store():
         pr.assign("bob", "defender")
         r6 = pr.for_serf("miner") is None and pr.for_serf("bob").name == "defender"
         r7 = (sorted(x.name for x in pr.BUILTIN.glob("*.md")) == builtin_files
-              and sorted(os.listdir(d)) == ["guard.md"] and (Path(d).parent / "serfs.json").is_file())
+              and sorted(os.listdir(d)) == ["guard.md"] and sorted(os.listdir(c)) == ["profiles", "serfs.json"])
         r8 = pr.role_text(None) == "" and pr.role_text(g).endswith(g.text) and not pr.valid_name("none")
     finally:
-        os.environ["FACTORIO_SERF_PROFILES"] = old
+        os.environ["FACTORIO_SERF_CONFIG"] = old
     got = [r1, r2, r3, r4, r5, r6, r7, r8]
-    check("profile store: three built-ins; yours saved outside the app, overriding a built-in by name and deleted "
+    check("profile store: four built-ins; yours saved outside the app, overriding a built-in by name and deleted "
           "back to it; built-ins can't be deleted; a serf keeps its profile, else the one with its name",
           all(got), got)
 
@@ -2354,9 +2400,10 @@ def test_profile_chat():
         await a._on_chat({"player": "spam", "message": "@digger profile miner"})
         r5 = a.profile.name == "guard" and not a.orders  # another player's line changes nothing
         await a._on_chat({"player": "alex", "message": "@serf profiles"})
-        r6 = "guard (yours) [digger]" in said[-1] and "defender:" in said[-1]
+        r6 = (said[-6].startswith("profiles (") and "- guard (yours) [digger]: Hold {the} line." not in said
+              and "- guard (yours) [digger]: Hold the east line." in said[-5:] and said[-4].startswith("- defender:"))
         await a._on_chat({"player": "alex", "message": "@serf profile delete guard"})
-        r7 = a.profile is None and "now have no profile" in said[-1]
+        r7 = a.profile is None and said[-1] == "deleted your profile guard; digger now has no profile"
         return r1, r2, r3, r4, r5, r6, r7, not reads
     got = _a.run(run())
     check("profile chat: set, define with braces, edit re-applies, a malformed line gets the usage, another player "

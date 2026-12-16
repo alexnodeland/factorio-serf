@@ -2,15 +2,15 @@
 profile shapes how a serf plans and what it favours; it never makes one turn down an order.
 
 Built-in profiles ship with the app (jev/data/profiles/*.md). A player's own live outside every checkout, in
-~/.config/factorio-serf/profiles (or $FACTORIO_SERF_PROFILES), so they carry across worlds; one with a built-in's name
-overrides it there. Which profile each serf has is kept beside them (serfs.json, by serf name), so a restarted app
-keeps it. A serf whose name is a profile's ("/serf add miner") starts with that profile.
+~/.config/factorio-serf/profiles ($FACTORIO_SERF_CONFIG/profiles), so they carry across worlds; one with a built-in's
+name overrides it there. Which profile each serf has is kept in the same folder's serfs.json, by serf name, so a
+restarted app keeps it. A serf whose name is a profile's ("/serf add miner") starts with that profile.
 
 A profile file: a one-line summary, a blank line, then the instructions.
 
 In game chat (Actor._profile_command, the owner only): "@miner profile builder", "@miner profile" (which one),
 "@miner profile none", "@serf profiles", "@serf profile show builder", "@serf profile new guard: <instructions>",
-"@serf profile edit guard: <instructions>", "@serf profile delete guard".
+"@serf profile edit guard: <instructions>", "@serf profile delete guard". Built in: builder, miner, defender, ops.
 """
 from __future__ import annotations
 
@@ -36,10 +36,14 @@ class Profile:
     builtin: bool = False  # a built-in of this name exists (so deleting a custom one brings it back)
 
 
+def config_dir() -> Path:
+    if os.environ.get("FACTORIO_SERF_CONFIG"):
+        return Path(os.environ["FACTORIO_SERF_CONFIG"])
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "factorio-serf"
+
+
 def user_dir() -> Path:
-    if os.environ.get("FACTORIO_SERF_PROFILES"):
-        return Path(os.environ["FACTORIO_SERF_PROFILES"])
-    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "factorio-serf" / "profiles"
+    return config_dir() / "profiles"
 
 
 def valid_name(name: str) -> bool:
@@ -102,7 +106,7 @@ def delete(name: str) -> bool:
 
 # ---------------------------------------------------------------------- which serf has which
 def _serfs_file() -> Path:
-    return user_dir().parent / "serfs.json"
+    return config_dir() / "serfs.json"
 
 
 def _serfs() -> dict[str, str]:

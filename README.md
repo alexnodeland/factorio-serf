@@ -100,8 +100,9 @@ to the one you're talking with (a new order goes to a free one if that one is bu
 `/serf remove miner` sends one away.
 
 **Profiles** give a serf a role: instructions its planner reads alongside its own, like a system prompt. A profile
-shapes how a serf plans and what it favours; it never makes one turn down an order. Three are built in: `builder`,
-`miner` and `defender` (turrets, walls, ammo and the research behind them). A serf named like a profile starts with
+shapes how a serf plans and what it favours; it never makes one turn down an order. Four are built in: `builder`,
+`miner`, `defender` (turrets, walls, ammo and the research behind them) and `ops` (looks at the whole base, finds what
+holds it back, and says which serf should fix what). A serf named like a profile starts with
 it (`/serf add defender`), and each keeps the profile you gave it when you restart the app.
 
 | | in chat |
@@ -114,7 +115,8 @@ it (`/serf add defender`), and each keeps the profile you gave it when you resta
 | delete yours | `@serf profile delete guard` |
 
 Your own profiles are plain text files in `~/.config/factorio-serf/profiles/` (first line: a one-line summary), kept
-for every world; one named like a built-in replaces it for you. The built-ins are in `jev/data/profiles/`.
+for every world; one named like a built-in replaces it for you. Which serf has which is in
+`~/.config/factorio-serf/serfs.json` (`$FACTORIO_SERF_CONFIG` moves both). The built-ins are in `jev/data/profiles/`.
 
 To host a world: [hosting/](hosting/README.md) (setup, tools, backups, the `!` collector, notes for a Claude Code
 session that runs the server).

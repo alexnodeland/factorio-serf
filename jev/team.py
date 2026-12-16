@@ -87,6 +87,7 @@ class Team:
         self.touched: dict[str, float] = {}
         self.away: dict[str, tuple[Game, asyncio.Task]] = {}  # serfs sent off, waiting for /serf join
         self._tasks: list[asyncio.Task] = []
+        self._expect = 0  # serfs being taken over at start (so the first one's greeting already counts the others)
         hub.route = self._route
 
     # ------------------------------------------------------------------ chat
@@ -113,9 +114,11 @@ class Team:
 
     # ------------------------------------------------------------------ serfs in and out
     async def run(self, stop: asyncio.Event) -> None:
-        for agent in await self.hub.owned():  # serfs this player already has in the world: taken over
-            if not self.wanted or agent.get("name") == self.wanted:
-                await self._add_safely(agent["name"])
+        owned = [a for a in await self.hub.owned() if not self.wanted or a.get("name") == self.wanted]
+        self._expect = len(owned)
+        for agent in owned:  # serfs this player already has in the world: taken over
+            await self._add_safely(agent["name"])
+        self._expect = 0
         if not self.actors:
             self._waiting()
         self._tasks += [asyncio.create_task(self._adds()), asyncio.create_task(self._removals())]
@@ -218,7 +221,7 @@ class Team:
         self.actors[g.name] = a
         you = self.hub.you
         who = f"{you}'s serf" if you else "a serf"
-        if len(self.actors) == 1:
+        if max(len(self.actors), self._expect) == 1:
             talk = f"{you}: talk to me with @serf" if you else f"talk to me with @{g.name}"
             leave = "/serf leave sends me away, /serf join brings me back"
         else:
