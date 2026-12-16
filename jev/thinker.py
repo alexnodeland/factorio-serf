@@ -253,6 +253,8 @@ class Thinker:
         self.lint_rounds = 0
         self.workdir, self.model, self.effort = workdir, model, effort
         self._cur_effort = effort  # the running session's
+        self.role = ""  # the serf's profile (jev/profiles.py role_text): read with the instructions; "" without one
+        self._cur_role = ""  # the running session's
         self.log_fn = log_fn or (lambda rec: None)
         self.queue: asyncio.Queue[Request] = asyncio.Queue()
         self.stats = ThinkStats()
@@ -306,7 +308,21 @@ class Thinker:
             sdk_tools.append(tool(tname, desc, schema)(make(tname)))
         server = create_sdk_mcp_server("game", tools=sdk_tools)
         self.workdir.mkdir(parents=True, exist_ok=True)
+        kw = dict(system_prompt=self._system_prompt(), mcp_servers={"game": server}, tools=[],
+                  allowed_tools=[f"mcp__game__{t[0]}" for t in TOOLS], setting_sources=[], model=self.model,
+                  cwd=str(self.workdir), max_turns=30,
+                  stderr=lambda line: log.debug("[thinker cli] %s", line))
+        if self.effort:
+            kw["effort"] = self.effort
+        self._options = ClaudeAgentOptions(**kw)
+        await self._connect()
+        self._task = asyncio.create_task(self._loop())
+
+    def _system_prompt(self) -> str:
+        """The planner's instructions: the fixed text, the built-in blocks, what the library holds, and the serf's
+        profile last (appended after the format, so a player's braces stay as written)."""
         from .library import lessons
+        self._cur_role = self.role
         system = SYSTEM.format(name=self.name)
         from . import blueprints as bp
         system += ("\n\nBuilt-in blocks (game-tested layouts; place with a block step, check ports with block_info; "
@@ -325,15 +341,7 @@ class Thinker:
         if learned:
             system += "\n\nLessons from earlier games (rules you wrote after plans that failed):\n" + \
                 "\n".join(f"- {x}" for x in learned)
-        kw = dict(system_prompt=system, mcp_servers={"game": server}, tools=[],
-                  allowed_tools=[f"mcp__game__{t[0]}" for t in TOOLS], setting_sources=[], model=self.model,
-                  cwd=str(self.workdir), max_turns=30,
-                  stderr=lambda line: log.debug("[thinker cli] %s", line))
-        if self.effort:
-            kw["effort"] = self.effort
-        self._options = ClaudeAgentOptions(**kw)
-        await self._connect()
-        self._task = asyncio.create_task(self._loop())
+        return system + self.role
 
     async def _connect(self) -> None:
         from claude_agent_sdk import ClaudeSDKClient
@@ -433,8 +441,13 @@ class Thinker:
             # session 24 times on 30 Oct, and each restart lost what the planner had read
             want = req.effort or (self._cur_effort if req.kind in ("question", "lesson") else self.effort)
             opts = getattr(self, "_options", None)
-            if opts is not None and (want != self._cur_effort or opts.model != self.model):
-                # effort and model are set when a session starts: a turn that wants others starts a fresh one
+            changed = want != self._cur_effort or self.role != self._cur_role
+            if opts is not None and (changed or opts.model != self.model):
+                # effort, model and the profile are set when a session starts: a turn that wants others starts a
+                # fresh one
+                if self.role != self._cur_role:
+                    opts.system_prompt = self._system_prompt()
+                    self.log_fn({"t": time.time(), "kind": "thinker_role", "role": self.role[:200]})
                 opts.effort, opts.model = want, self.model
                 self._cur_effort = want
                 await self._restart()

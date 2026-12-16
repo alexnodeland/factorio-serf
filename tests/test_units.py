@@ -9,6 +9,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+# profiles (jev/profiles.py) live in a scratch folder here, never the player's ~/.config
+import os as _os  # noqa: E402
+import tempfile as _tempfile  # noqa: E402
+_os.environ["FACTORIO_SERF_PROFILES"] = _tempfile.mkdtemp(prefix="serf-profiles-")
 
 from jev.decide import failure_facts  # noqa: E402
 from jev.lint import lint  # noqa: E402
@@ -1801,6 +1805,7 @@ def _fake_actor(owner="otterplex", name="otterplex-serf", share=False):
 
     class Fake:
         _settings_command = Actor._settings_command
+        _profile_command = Actor._profile_command
         settings_words = Actor.settings_words
         set_model = Actor.set_model
         _on_chat = Actor._on_chat
@@ -1813,6 +1818,7 @@ def _fake_actor(owner="otterplex", name="otterplex-serf", share=False):
             self.jev = SimpleNamespace(model="claude-sonnet-5-5")
             self.said, self.told, self.read, self.flags = [], [], [], []
             self.metrics, self.project = {"chat_lines": 0}, None
+            self.profile, self.team = None, None
 
         async def say(self, t):
             self.said.append(t)
@@ -2040,6 +2046,8 @@ def test_team_route():
          (set(), "sibling")),
         ("another player: every serf applies its own rules", r("@miner help me", two, speaker="spam"),
          ({"miner", "builder"}, "other player")),
+        ("a profile line with @serf: the serf talked with, not all", r("@serf profiles", two), ({"builder"}, "focus")),
+        ("@all profile none: every serf", r("@all profile none", two), ({"miner", "builder"}, "all")),
         ("with several, @serf means any of them, even with one called serf",
          r("@serf build", [Seat("serf"), Seat("miner", touched=990.0)]), ({"miner"}, "focus")),
     ]
@@ -2245,6 +2253,156 @@ def test_team_run_wiring():
     got = _a.run(run())
     check("team run: takes over the player's serf, /serf add brings in alex-serf2 (greeted with @name/@serf/@all), "
           "/serf remove stops one, a failed add is told and the next works, Ctrl-C the rest", all(got), got)
+
+
+def test_profile_commands_parse():
+    from jev.profiles import parse_command as p
+    cases = [
+        ("@serf profiles", ("list", "", "")),
+        ("@miner profile builder", ("set", "builder", "")),
+        ("miner, profile builder", ("set", "builder", "")),
+        ("@miner profile", ("show", "", "")),
+        ("@miner profile?", ("show", "", "")),
+        ("@miner profile none", ("set", "", "")),
+        ("@serf profile show Defender", ("view", "defender", "")),
+        ("@serf profile new guard: Keep {turrets} fed on the North wall.",
+         ("define", "guard", "Keep {turrets} fed on the North wall.")),
+        ("@serf profile edit Guard: hold the line", ("define", "guard", "hold the line")),
+        ("@serf profile delete guard", ("delete", "guard", "")),
+        ("@serf profile new guard", ("usage", "", "")),
+        ("@serf profile builder right now", ("usage", "", "")),
+        ("@serf mine 20 iron ore", None),
+        ("@serf build a profile of the base", None),
+    ]
+    bad = [(m, p(m), want) for m, want in cases if p(m) != want]
+    check("profile commands: list, set, show, view, define (case and braces kept), delete; a malformed one is usage, "
+          "an order isn't a profile line", not bad, bad)
+
+
+def test_profile_store():
+    import os
+    import tempfile
+    from jev import profiles as pr
+    old = os.environ["FACTORIO_SERF_PROFILES"]
+    os.environ["FACTORIO_SERF_PROFILES"] = d = tempfile.mkdtemp()
+    try:
+        builtin_files = sorted(x.name for x in pr.BUILTIN.glob("*.md"))
+        names = list(pr.all_profiles())
+        r1 = names == ["builder", "defender", "miner"] and all(p.summary and p.text for p in pr.all_profiles().values())
+        g = pr.save("guard", "Keep the turrets on the north wall fed. Walls first.")
+        r2 = g.custom and g.summary == "Keep the turrets on the north wall fed." and not g.builtin
+        mine = pr.save("builder", "Only ever build with blue belts.")
+        r3 = pr.load("builder").custom and mine.builtin and list(pr.all_profiles())[-1] == "guard"
+        r4 = pr.delete("builder") and not pr.load("builder").custom and not pr.delete("miner")
+        r5 = (pr.for_serf("miner").name == "miner" and pr.for_serf("bob") is None)
+        pr.assign("miner", "")
+        pr.assign("bob", "defender")
+        r6 = pr.for_serf("miner") is None and pr.for_serf("bob").name == "defender"
+        r7 = (sorted(x.name for x in pr.BUILTIN.glob("*.md")) == builtin_files
+              and sorted(os.listdir(d)) == ["guard.md"] and (Path(d).parent / "serfs.json").is_file())
+        r8 = pr.role_text(None) == "" and pr.role_text(g).endswith(g.text) and not pr.valid_name("none")
+    finally:
+        os.environ["FACTORIO_SERF_PROFILES"] = old
+    got = [r1, r2, r3, r4, r5, r6, r7, r8]
+    check("profile store: three built-ins; yours saved outside the app, overriding a built-in by name and deleted "
+          "back to it; built-ins can't be deleted; a serf keeps its profile, else the one with its name",
+          all(got), got)
+
+
+def test_profile_chat():
+    """The owner's profile lines are handled by code: no model call, never an order."""
+    import asyncio as _a
+    import os
+    import tempfile
+    from jev import profiles as pr
+    from jev.actor import Actor
+
+    class G:
+        away, empty, you, surface = False, False, "alex", None
+
+        def __init__(self):
+            self.said = []
+
+        async def call(self, op, timeout=30, **kw):
+            return {}
+
+        async def cancel(self, reason="", job=None):
+            pass
+
+        async def say(self, text):
+            self.said.append(text)
+
+    async def run():
+        a = Actor(G(), None, Path(tempfile.mkdtemp()), "digger", think=False)
+        reads = []
+
+        async def read_chat(*args, **kw):
+            reads.append(args)
+            raise AssertionError("a profile line reached the chat reader")
+        a._read_chat = read_chat
+        a.jev = type("J", (), {"model": "claude-sonnet-5-5"})()
+        said = a.g.said
+        await a._on_chat({"player": "alex", "message": "@serf profile defender"})
+        r1 = a.profile and a.profile.name == "defender" and said[-1].startswith("ok, I'm the defender now")
+        r2 = pr.for_serf("digger").name == "defender" and a.settings_words().startswith("defender profile, ")
+        await a._on_chat({"player": "alex", "message": "@serf profile new guard: Hold {the} line. Walls first."})
+        await a._on_chat({"player": "alex", "message": "@serf profile guard"})
+        await a._on_chat({"player": "alex", "message": "@serf profile edit guard: Hold the east line."})
+        r3 = a.profile.name == "guard" and a.profile.text == "Hold the east line." and "now works to it" in said[-1]
+        await a._on_chat({"player": "alex", "message": "@serf profile new guard"})
+        r4 = said[-1] == pr.USAGE
+        await a._on_chat({"player": "spam", "message": "@digger profile miner"})
+        r5 = a.profile.name == "guard" and not a.orders  # another player's line changes nothing
+        await a._on_chat({"player": "alex", "message": "@serf profiles"})
+        r6 = "guard (yours) [digger]" in said[-1] and "defender:" in said[-1]
+        await a._on_chat({"player": "alex", "message": "@serf profile delete guard"})
+        r7 = a.profile is None and "now have no profile" in said[-1]
+        return r1, r2, r3, r4, r5, r6, r7, not reads
+    got = _a.run(run())
+    check("profile chat: set, define with braces, edit re-applies, a malformed line gets the usage, another player "
+          "can't, the list marks who has which, delete clears it; no model call", all(got), got)
+
+
+def test_profile_planner_prompt():
+    """No profile: the planner's instructions are as before. A change restarts the session once, at its next turn."""
+    import asyncio as _a
+    import tempfile
+    from types import SimpleNamespace
+    from jev.thinker import Request, Thinker
+
+    async def run():
+        async def on_plan(plan, req):
+            pass
+        th = Thinker("serf", {}, on_plan, Path(tempfile.mkdtemp()))
+        base = th._system_prompt()
+        th.role = "\n\nYour role: {x} defend"
+        with_role = th._system_prompt()
+        th.role = ""
+        th._cur_role = ""
+        th._options = SimpleNamespace(effort=None, model=th.model, system_prompt=base)
+        restarts = []
+
+        async def restart():
+            restarts.append(th._options.system_prompt)
+
+        async def turn(prompt, req):
+            pass
+        th._restart, th._turn = restart, turn
+        task = _a.create_task(th._loop())
+        th.ask(Request("order", "a", 1))
+        for _ in range(10):
+            await _a.sleep(0.002)
+        th.role = "\n\nYour role: {x} defend"
+        for r in (Request("order", "b", 2), Request("order", "c", 3)):
+            th.ask(r)
+            for _ in range(10):
+                await _a.sleep(0.002)
+        task.cancel()
+        return ("Your role" not in base, with_role == base + "\n\nYour role: {x} defend", len(restarts) == 1,
+                restarts[:1] == [with_role])
+    got = _a.run(run())
+    check("profile prompt: none adds nothing; one is appended as written; a change restarts the planner once, at its "
+          "next turn, with the new instructions", all(got), got)
 
 
 if __name__ == "__main__":

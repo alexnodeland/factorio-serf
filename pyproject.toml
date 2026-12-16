@@ -22,4 +22,4 @@ serf = "jev.cli:serf"
 include = ["jev", "jev.*"]
 
 [tool.setuptools.package-data]
-jev = ["data/*.json", "blueprints/*.json"]
+jev = ["data/*.json", "data/profiles/*.md", "blueprints/*.json"]
