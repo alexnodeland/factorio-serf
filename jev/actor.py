@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from . import craft, decide, quickbuild
+from . import craft, decide, profiles, quickbuild
 from .project import OBVIOUS, Project
 from .fastpaths import FastPaths
 from .game import Game
@@ -198,6 +198,10 @@ class Actor(FastPaths):
         self.review_quick = True  # the planner looks over what the quick paths built, when it's free
         self.thinker = Thinker(name, self._thinker_tools(), self._on_plan, workdir / "thinker", self.log,
                                effort=thinker_effort, lint_fn=self._lint) if think else None
+        # its profile (jev/profiles.py): the one it had last, else the one named like it ("/serf add miner")
+        self.profile: profiles.Profile | None = profiles.for_serf(name)
+        if self.thinker:
+            self.thinker.role = profiles.role_text(self.profile)
         # Opus reads each chat line (what it's for, what to do, the reply); without Opus, plain rules
         self.chat_reader = ChatReader(name) if think else None
         self.heard: list[tuple[float, str, str]] = []  # the chat so far (time, who, line), its own lines too
@@ -318,10 +322,105 @@ class Actor(FastPaths):
             self.chat_reader.lines = self.chat_reader.FRESH_EVERY  # a fresh session on the next line
 
     def settings_words(self) -> str:
+        role = f"{self.profile.name} profile, " if self.profile else ""
         if not self.thinker:
-            return f"no planner; quick reads {short_model(self.jev.model)}"
-        return (f"planning with {short_model(self.thinker.model)} at {self.thinker.effort or 'default'} effort, quick "
-                f"reads with {short_model(self.jev.model)}")
+            return f"{role}no planner; quick reads {short_model(self.jev.model)}"
+        return (f"{role}planning with {short_model(self.thinker.model)} at {self.thinker.effort or 'default'} effort, "
+                f"quick reads with {short_model(self.jev.model)}")
+
+    # ------------------------------------------------------------------ profiles (jev/profiles.py)
+    def set_profile(self, p: profiles.Profile | None) -> None:
+        """Give it a profile (None: none), remembered by its name; the planner reads it from its next turn."""
+        self.profile = p
+        profiles.assign(self.name, p.name if p else "")
+        if self.thinker:
+            self.thinker.role = profiles.role_text(p)
+
+    def _crew(self) -> list[Actor]:
+        """The serfs this app runs: the team's, or just this one."""
+        return list(self.team.actors.values()) if self.team else [self]
+
+    def _profiles_lines(self) -> list[str]:
+        """The profiles, for chat: one line each (name, who has it, summary), or the names alone when there are many."""
+        ps = profiles.all_profiles()
+        if not ps:
+            return ["no profiles yet: @serf profile new <name>: <instructions> makes one"]
+        who: dict[str, list[str]] = {}
+        for a in self._crew():
+            if a.profile:
+                who.setdefault(a.profile.name, []).append(a.name)
+
+        def label(n: str, p: profiles.Profile) -> str:
+            return n + (" (yours)" if p.custom else "") + (f" [{', '.join(who[n])}]" if n in who else "")
+        if len(ps) > 8:
+            return ["profiles: " + ", ".join(label(n, p) for n, p in ps.items())
+                    + ". @serf profile show <name> reads one; @<serf> profile <name> sets one"]
+        return (["profiles (@<serf> profile <name> sets one):"]
+                + [f"- {label(n, p)}: {p.summary}"[:480] for n, p in ps.items()])
+
+    async def _profile_command(self, msg: str) -> bool:
+        """The owner's profile line ("@miner profile builder", "@serf profiles", "@serf profile new guard: ..."):
+        handled by code, no model call. False when the line is something else."""
+        cmd = profiles.parse_command(msg)
+        if not cmd:
+            return False
+        op, name, text = cmd
+        if op == "usage":
+            await self.say(profiles.USAGE)
+        elif op == "list":
+            for line in self._profiles_lines():
+                await self.say(line)
+        elif op == "show":
+            await self.say(f"my profile: {self.profile.name} ({self.profile.summary})" if self.profile else
+                           "no profile: I take any job as it comes. @serf profiles lists them")
+        elif op == "view":
+            p = profiles.load(name)
+            if not p:
+                await self.say(f"no profile called {name}. @serf profiles lists them")
+            else:
+                full = f"{p.name}{' (yours)' if p.custom else ''}: {p.text}"
+                for i in range(0, min(len(full), 4 * 480), 480):
+                    await self.say(full[i:i + 480])
+        elif op == "set":
+            p = profiles.load(name) if name else None
+            if name and not p:
+                await self.say(f"no profile called {name}. @serf profiles lists them")
+            else:
+                self.set_profile(p)
+                await self.say(f"ok, I'm the {p.name} now: {p.summary}" if p else
+                               "ok, no profile: I take any job as it comes")
+        elif op == "define":
+            if not profiles.valid_name(name):
+                await self.say("a profile name is letters, digits, - and _, starting with a letter, and not a command "
+                               "or model word")
+            else:
+                before = profiles.load(name)
+                p = profiles.save(name, text)
+                users = [a for a in self._crew() if a.profile and a.profile.name == name]
+                for a in users:
+                    a.set_profile(p)
+                verb = ("updated" if before and before.custom else
+                        "saved your own copy of" if before else "saved")
+                await self.say(f"{verb} profile {name}, on this computer for every world" +
+                               (f"; {', '.join(a.name for a in users)} now work{'s' if len(users) == 1 else ''} to "
+                                "it" if users else f". @<serf> profile {name} sets it"))
+        elif op == "delete":
+            p = profiles.load(name)
+            if not p:
+                await self.say(f"no profile called {name}")
+            elif not p.custom:
+                await self.say(f"{name} is built in, so it stays (profile edit {name}: ... makes your own copy)")
+            else:
+                profiles.delete(name)
+                back = profiles.load(name)  # the built-in of that name, if there is one
+                users = [a for a in self._crew() if a.profile and a.profile.name == name]
+                for a in users:
+                    a.set_profile(back)
+                one = len(users) == 1
+                note = (f"; {', '.join(a.name for a in users)} now " + (("uses" if one else "use") + " the built-in one"
+                        if back else ("has" if one else "have") + " no profile")) if users else ""
+                await self.say(f"deleted your profile {name}" + (" (the built-in one is back)" if back else "") + note)
+        return True
 
     async def _settings_command(self, msg: str) -> bool:
         """The owner's "@serf set effort high" / "@serf use sonnet" / "@serf settings": changed at once, no model
@@ -597,6 +696,8 @@ class Actor(FastPaths):
                 return
             if not (self.share and (named or "@all" in msg.lower())):
                 return
+        if mine and owner and (named or re.search(r"@(?:serf|all)\b", msg, re.I)) and await self._profile_command(msg):
+            return
         if mine and owner and (named or re.search(r"@serf\b", msg, re.I)) and await self._settings_command(msg):
             return
         if self.g.away:
@@ -756,6 +857,8 @@ class Actor(FastPaths):
                      "players_online": getattr(self.g, "players", None), "my_last_line": self.last_said,
                      "seconds_since_my_last_line": round(now - self.last_said_t) if self.last_said else None,
                      "recent_chat": [f"{now - t:.0f}s ago {who}: {text[:200]}" for t, who, text in self.heard[-12:]]}
+        if getattr(self, "profile", None):  # (its role: how it works, not which lines are for it)
+            sit["my_profile"] = f"{self.profile.name}: {self.profile.summary}"
         if assigned:
             sit["assigned"] = ("given through the Todo List or by a project, not said in chat: it is a new_job; pick "
                                "its playbook and multi")
@@ -973,8 +1076,11 @@ class Actor(FastPaths):
                 doing += f", walking to {fmt_xy(job['walking_to'])}"
             whose = ""
             if a.get("owner"):  # several serfs of one player (jev/team.py): its siblings are the same player's
-                whose = (f" (also {a['owner']}'s, your fellow serf)" if a.get("owner") == getattr(self.g, "you", None)
-                         else f" ({a['owner']}'s)")
+                team = getattr(self, "team", None)  # (stand-ins for the actor in tests have none)
+                sib = team.actors.get(a["name"]) if team else None
+                role = f", the {sib.profile.name}" if sib and sib.profile else ""
+                whose = (f" (also {a['owner']}'s, your fellow serf{role})"
+                         if a.get("owner") == getattr(self.g, "you", None) else f" ({a['owner']}'s)")
             out.append(f"{a['name']}{whose} at {fmt_xy(pos)}: " + doing
                        + (f", {a['queued']} queued" if a.get("queued") else ""))
         if not out:

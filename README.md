@@ -94,6 +94,30 @@ someone else's already is). Your serf takes orders only from you, and to you it'
 work but can't spend your Claude usage (`serf --share` lets anyone who names it give it orders). The mod keeps serfs
 from taking over each other, and the server can cap how many each player has (mod setting).
 
+**Several serfs:** each `/serf add` brings in another, up to the server's cap (2 unless the host changes it), and one
+`serf` app runs them all. Name them as you add them (`/serf add miner`). `@miner ...` talks to that one, `@serf ...`
+to the one you're talking with (a new order goes to a free one if that one is busy), and `@all ...` to all of them.
+`/serf remove miner` sends one away.
+
+**Profiles** give a serf a role: instructions its planner reads alongside its own, like a system prompt. A profile
+shapes how a serf plans and what it favours; it never makes one turn down an order. Four are built in: `builder`,
+`miner`, `defender` (turrets, walls, ammo and the research behind them) and `ops` (looks at the whole base, finds what
+holds it back, and says which serf should fix what). A serf named like a profile starts with
+it (`/serf add defender`), and each keeps the profile you gave it when you restart the app.
+
+| | in chat |
+|---|---|
+| list them, and who has which | `@serf profiles` |
+| give one to a serf, or take it away | `@miner profile builder`, `@miner profile none` |
+| which one it has | `@miner profile` |
+| read one | `@serf profile show defender` |
+| make your own, or change it | `@serf profile new guard: Keep the north wall's turrets loaded...`, `@serf profile edit guard: ...` |
+| delete yours | `@serf profile delete guard` |
+
+Your own profiles are plain text files in `~/.config/factorio-serf/profiles/` (first line: a one-line summary), kept
+for every world; one named like a built-in replaces it for you. Which serf has which is in
+`~/.config/factorio-serf/serfs.json` (`$FACTORIO_SERF_CONFIG` moves both). The built-ins are in `jev/data/profiles/`.
+
 To host a world: [hosting/](hosting/README.md) (setup, tools, backups, the `!` collector, notes for a Claude Code
 session that runs the server).
 

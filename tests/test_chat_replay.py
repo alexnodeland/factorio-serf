@@ -22,6 +22,10 @@ from typing import Callable
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+# profiles (jev/profiles.py) live in a scratch folder here, never the player's ~/.config
+import os as _os  # noqa: E402
+import tempfile as _tempfile  # noqa: E402
+_os.environ["FACTORIO_SERF_CONFIG"] = _tempfile.mkdtemp(prefix="serf-config-")
 
 import jev.actor as actor_mod  # noqa: E402
 from jev.chat_reader import ChatDecision, ChatReaderError  # noqa: E402
