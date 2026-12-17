@@ -5,6 +5,12 @@ a clear spot of a copy of the crew-test stage and prints ok/FAIL like tests/test
     .venv/bin/python tests/live_checks.py                    # instance 60
     .venv/bin/python tests/live_checks.py --instance 61 --only escape,launch
 
+On a machine with only a Steam copy of Factorio, point the tooling at it and start from a fresh test map;
+`queue` and `abort` need nothing on the map, most other checks want crew-test's clear ground near spawn:
+    export FACTORIO_SERF_INSTALL=~/snap/steam/common/.local/share/Steam/steamapps/common/Factorio
+    .venv/bin/python scripts/instance.py newstage /tmp/serf-stage/test.zip
+    .venv/bin/python tests/live_checks.py --instance 61 --stage /tmp/serf-stage/test.zip --only queue,abort
+
 Checks: progress op numbers; a blueprint laid over an identical built copy plans no ghosts; an inserter-fed boiler
 isn't "low on fuel"; an action waiting in the queue gives up on its own, without cancelling the job ahead of it, and
 a job that runs too long is cancelled alone; a cancelled order (Runner.abort) stops at its next action; the escape
@@ -16,6 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
+import signal
 import sys
 import time
 from pathlib import Path
@@ -2440,7 +2447,9 @@ CHECKS = {"mod041": chk_mod041, "escaperock": chk_escape_rocks, "progress": chk_
 async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--instance", type=int, default=60, help="test server id, 60-69")
-    ap.add_argument("--stage", default="crew-test")
+    ap.add_argument("--stage", default="crew-test",
+                    help="save name in the install's saves/ (no .zip), or a path, e.g. one from "
+                         "`scripts/instance.py newstage <path>`")
     ap.add_argument("--only", help="comma list of checks: " + ",".join(CHECKS))
     a = ap.parse_args()
     if not 60 <= a.instance <= 69:
@@ -2448,7 +2457,21 @@ async def main() -> int:
     only = a.only.split(",") if a.only else list(CHECKS)
     inst = Instance(a.instance, a.stage)
     print(f"starting instance {a.instance} on a copy of {a.stage}", flush=True)
-    await asyncio.to_thread(inst.start, 300)
+    # The server runs in its own session, so a SIGTERM (a `timeout`) or SIGHUP here would leave it running: turn them
+    # into a cancel of this run, which stops the server on the way out.
+    loop, me = asyncio.get_running_loop(), asyncio.current_task()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        loop.add_signal_handler(sig, me.cancel)
+    starting = asyncio.ensure_future(asyncio.to_thread(inst.start, 300))
+    try:
+        await asyncio.shield(starting)
+    except asyncio.CancelledError:  # the start thread can't be interrupted: let it finish, then stop what it started
+        try:
+            await starting
+        except BaseException:  # noqa: BLE001 (a failed start stops its own server)
+            pass
+        await asyncio.to_thread(inst.stop)
+        raise
     g = None
     state: dict = {}
     try:
@@ -2473,4 +2496,8 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    try:
+        sys.exit(asyncio.run(main()))
+    except asyncio.CancelledError:
+        print("\nstopped by a signal; the test server was stopped", flush=True)
+        sys.exit(1)

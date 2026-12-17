@@ -76,10 +76,14 @@ async def play(a) -> None:
     await actor.start()
     who = f"{g.you}'s serf" if g.you else "a serf"
     talk = f"{g.you}: talk to me with @serf" if g.you else f"talk to me with @{g.name}"
-    await g.say(f"{g.name} here, {who} ({actor.settings_words()}). {talk}; /serf leave sends me away, /serf join "
-                f"brings me back. @serf help lists the rest.")
+    hello = [f"{g.name} here, {who} ({actor.settings_words()}). {talk}; /serf leave sends me away, /serf join "
+             f"brings me back. @serf help lists the rest."]
     if a.note:  # live testing: what changed since the last restart
-        await g.say(f"[update] {a.note}")
+        hello.append(f"[update] {a.note}")
+    for line in hello:
+        await g.say(line)
+    actor.log({"kind": "greeting", "text": "\n".join(hello)})  # (not "say": its words aren't a reply to anyone)
+    log_game_lines(actor, g)
     print(f"{g.name} is in the game. Logs: {state}. Ctrl-C to stop.", flush=True)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -93,6 +97,19 @@ async def play(a) -> None:
     print(f"jev: {jev.stats.as_dict()}", flush=True)
     if actor.thinker:
         print(f"thinker: {actor.thinker.stats}", flush=True)
+
+
+def log_game_lines(actor: Actor, g: Game) -> None:
+    """Every line the serf says in game goes in its log as a "say" record. Actor.say logs its own lines; lines said
+    straight through Game.say (the @serf help list, which mustn't count as talk) were missing from the log, so a
+    reply seen in game couldn't be found afterwards. Actor.say's own lines aren't logged twice."""
+    raw = g.say
+
+    async def say(text: str) -> None:
+        if text is not actor.last_said:
+            actor.log({"kind": "say", "text": text, "direct": True})
+        await raw(text)
+    g.say = say
 
 
 async def play_own(a, crew) -> None:

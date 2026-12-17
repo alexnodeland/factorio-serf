@@ -3,10 +3,17 @@
 
 Instance K gets its own write-data dir server/instances/K/ (Factorio locks write-data, so two servers can't
 share one), game port 34200+K and RCON 27100+K, both bound to 127.0.0.1, and a random RCON password. The stage
-save is *copied* in; the original in server/factorio/saves is never written.
+save is *copied* in; the original in <install>/saves is never written.
+
+The install (binary + data folder) is server/factorio in the repo, unless FACTORIO_SERF_INSTALL names another one,
+e.g. a Steam copy of Factorio. Only the install's bin/ and data/ (and, for a named stage or "live" mods, its own
+saves/ and mods/) are read. A player's own Factorio data folder (~/.factorio, the Steam snap's ~/.factorio: their
+saves, mods and config) is never read or written; every server runs on its own config.ini, write-data and mods.
+A test server never opens Lua UDP on 27200 (the live serf app's port) and is stopped only by its own PID.
 
     scripts/instance.py start 1 crew-e2e4      # start instance 1 from that stage; prints host/port/password file
     scripts/instance.py stop 1 | status [K] | log 1
+    scripts/instance.py newstage /tmp/x/test.zip   # write a fresh test map (biters off) there, for `start`
 
     from scripts.instance import Instance
     with Instance(1, "crew-e2e4") as inst:     # stops on exit, even on exceptions
@@ -24,6 +31,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -33,8 +41,14 @@ sys.path.insert(0, str(ROOT))
 from jev.peace import biters_off  # noqa: E402
 from jev.rcon import Crew, Rcon  # noqa: E402
 
-INSTALL = ROOT / "server/factorio"
+# Which Factorio install to run: FACTORIO_SERF_INSTALL if set (e.g. a Steam copy), else server/factorio as always.
+INSTALL = Path(os.environ["FACTORIO_SERF_INSTALL"]).expanduser() if os.environ.get("FACTORIO_SERF_INSTALL") \
+    else ROOT / "server/factorio"
 BIN = INSTALL / "bin/x64/factorio"
+# A player's own Factorio data folders (saves, mods, config): never read, never written, never a fallback.
+PLAYER_DATA = [Path.home() / ".factorio", Path.home() / "snap/steam/common/.factorio",
+               Path.home() / ".var/app/com.valvesoftware.Steam/.factorio"]
+LIVE_UDP_PORT = 27200  # the live serf app's Lua UDP port; a test server never opens it
 INSTANCES = ROOT / "server/instances"
 MOD_SRC = ROOT / "mod/factorio-serf"
 GAME_PORT_BASE, RCON_PORT_BASE = 34200, 27100
@@ -64,6 +78,23 @@ def _run_sync(coro_fn, timeout: float):
     if "v" not in box:
         raise TimeoutError("timed out")
     return box["v"]
+
+
+def _player_data(path: str | Path) -> bool:
+    """True if path is in (or is) a player's own Factorio data folder."""
+    p = Path(os.path.realpath(Path(path).expanduser()))
+    for d in PLAYER_DATA:
+        d = Path(os.path.normpath(d))  # no realpath: not even a stat of a player's folder
+        if p == d or d in p.parents:
+            return True
+    return False
+
+
+def _check_install() -> None:
+    if _player_data(INSTALL):
+        raise RuntimeError(f"FACTORIO_SERF_INSTALL points into a player's own Factorio data folder: {INSTALL}")
+    if not BIN.is_file() or not os.access(BIN, os.X_OK):
+        raise FileNotFoundError(f"no Factorio binary at {BIN} (set FACTORIO_SERF_INSTALL to the install's folder)")
 
 
 def _port_free(port: int, kind: int) -> bool:
@@ -118,7 +149,8 @@ class Instance:
             cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
         except OSError:
             return None
-        return pid if str(self.dir) in cmd and "factorio" in cmd else None
+        # "<dir>/" so instance 6 never takes instance 61's server for its own
+        return pid if f"{self.dir}/" in cmd and "factorio" in cmd else None
 
     def running(self) -> bool:
         return self.pid() is not None
@@ -133,6 +165,9 @@ class Instance:
         p = Path(str(self.stage))
         if not p.suffix:
             p = INSTALL / "saves" / f"{p.name}.zip"
+        if _player_data(p):
+            raise RuntimeError(f"won't use a save from a player's own Factorio data folder: {p} "
+                               "(make a test map with `scripts/instance.py newstage <path>`)")
         if not p.exists():
             raise FileNotFoundError(f"stage save not found: {p}")
         return p
@@ -157,6 +192,9 @@ class Instance:
         if self.mods == "live":
             # The user's world needs the user's mods (a copy of their save runs here, never the original).
             live = INSTALL / "mods"
+            if _player_data(live) or not (live / "mod-list.json").is_file():
+                raise RuntimeError(f"\"live\" mods need the install's own mods folder with a mod-list.json: {live} "
+                                   "(a player's own mods folder is never used)")
             for z in live.glob("*.zip"):
                 (mods / z.name).symlink_to(z)
             ml = json.loads((live / "mod-list.json").read_text())
@@ -206,8 +244,11 @@ class Instance:
         for port, kind, what in ((self.game_port, socket.SOCK_DGRAM, "game"), (self.rcon_port, socket.SOCK_STREAM, "rcon")):
             if not _port_free(port, kind):
                 raise RuntimeError(f"{what} port {port} is in use")
+        if self.udp and self.udp_port == LIVE_UDP_PORT:
+            raise RuntimeError(f"instance {self.k} would open Lua UDP on {LIVE_UDP_PORT}, the live serf app's port")
+        _check_install()
         self.prepare()
-        cmd = [str(BIN), "-c", str(self.dir / "config/config.ini"),
+        cmd = [str(BIN), "-c", str(self.dir / "config/config.ini"), "--mod-directory", str(self.dir / "mods"),
                "--start-server", str(self.save_path),
                "--server-settings", str(self.dir / "server-settings.json"),
                "--bind", f"127.0.0.1:{self.game_port}",
@@ -327,12 +368,81 @@ def stop(k: int) -> bool:
     return Instance(k).stop()
 
 
+# Biters off from the first tick (instance.start removes any that are left, too).
+NEWSTAGE_MAP_GEN = {"peaceful_mode": True, "starting_area": 3,
+                    "autoplace_controls": {"enemy-base": {"frequency": 0, "size": 0, "richness": 0}}}
+
+
+def newstage(path: str | Path, seed: int | None = 1, overwrite: bool = False, timeout: float = 180) -> Path:
+    """Write a fresh test map save to `path`: the install's binary --create's it with the bench mod set (vanilla Space
+    Age + the serf mod), biters off. Everything it runs on (config.ini, write-data, mods) is a throwaway folder;
+    nothing of a player's is read. Refuses to write over an existing file unless overwrite is set."""
+    out = Path(path).expanduser().resolve()
+    if out.suffix != ".zip":
+        raise ValueError(f"a save is a .zip: {out}")
+    if _player_data(out):
+        raise RuntimeError(f"won't write into a player's own Factorio data folder: {out}")
+    if out.exists() and not overwrite:
+        raise FileExistsError(f"{out} already exists; pick a new path (or pass --overwrite if it's a test map)")
+    _check_install()
+    work = Path(tempfile.mkdtemp(prefix="serf-newstage-"))
+    try:
+        (work / "config").mkdir()
+        (work / "config/config.ini").write_text(
+            f"[path]\nread-data={INSTALL / 'data'}\nwrite-data={work}\n[general]\nlocale=auto\n")
+        mods = work / "mods"
+        mods.mkdir()
+        (mods / "factorio-serf").symlink_to(MOD_SRC)
+        (mods / "mod-list.json").write_text(json.dumps({"mods": [{"name": n, "enabled": True}
+                                                                  for n in REQUIRED_MODS]}, indent=2))
+        if BENCH_SETTINGS.exists():
+            shutil.copy2(BENCH_SETTINGS, mods / "mod-settings.dat")
+        gen = dict(NEWSTAGE_MAP_GEN, seed=seed)
+        (work / "map-gen-settings.json").write_text(json.dumps(gen, indent=2))
+        # map settings must be complete: the install's own example (defaults), with evolution and expansion off
+        ms = json.loads((INSTALL / "data/map-settings.example.json").read_text())
+        ms["enemy_evolution"]["enabled"] = False
+        ms["enemy_expansion"]["enabled"] = False
+        (work / "map-settings.json").write_text(json.dumps(ms, indent=2))
+        save = work / "saves" / out.name
+        save.parent.mkdir()
+        log = work / "create.log"
+        cmd = [str(BIN), "-c", str(work / "config/config.ini"), "--mod-directory", str(mods),
+               "--create", str(save), "--map-gen-settings", str(work / "map-gen-settings.json"),
+               "--map-settings", str(work / "map-settings.json")]
+        with open(log, "w") as logf:
+            proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    cwd=work, start_new_session=True)
+            try:
+                rc = proc.wait(timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()  # our own PID only
+                proc.wait(10)
+                raise TimeoutError(f"creating the map took over {timeout:.0f}s:\n" + _tail(log))
+        if rc != 0 or not save.is_file():
+            raise RuntimeError(f"the binary couldn't create a map (exit {rc}):\n" + _tail(log))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        part = out.with_name(out.name + ".part")
+        shutil.copy2(save, part)
+        os.replace(part, out)
+        return out
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _tail(path: Path, n: int = 25) -> str:
+    try:
+        return "\n".join(path.read_text(errors="replace").splitlines()[-n:])
+    except OSError:
+        return ""
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start")
     s.add_argument("k", type=int)
-    s.add_argument("stage", help="save name in server/factorio/saves (no .zip) or a path")
+    s.add_argument("stage", help="save name in <install>/saves (no .zip) or a path")
     s.add_argument("--timeout", type=float, default=180)
     sub.add_parser("stop").add_argument("k", type=int)
     st = sub.add_parser("status")
@@ -340,6 +450,11 @@ def main() -> None:
     lg = sub.add_parser("log")
     lg.add_argument("k", type=int)
     lg.add_argument("-n", type=int, default=40)
+    ns = sub.add_parser("newstage", help="write a fresh test map save (biters off) to a path")
+    ns.add_argument("path", help="where to write the save (.zip); never a player's own saves folder")
+    ns.add_argument("--seed", type=int, default=1, help="map seed (default 1, so test maps repeat)")
+    ns.add_argument("--overwrite", action="store_true", help="replace an existing file at path")
+    ns.add_argument("--timeout", type=float, default=180)
     a = p.parse_args()
     if a.cmd == "start":
         inst = Instance(a.k, a.stage).start(a.timeout)
@@ -352,6 +467,8 @@ def main() -> None:
             print(json.dumps(Instance(k).info()))
     elif a.cmd == "log":
         print(Instance(a.k).tail(a.n))
+    elif a.cmd == "newstage":
+        print(newstage(a.path, a.seed, a.overwrite, a.timeout))
 
 
 if __name__ == "__main__":

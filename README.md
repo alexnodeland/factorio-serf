@@ -219,6 +219,40 @@ A campaign plays a world in generations (4 h each by default), each from the las
 got nowhere; progress is probed every few minutes against a 0-10 milestone ladder (`jev/progress.py`: smelting,
 power, red, green, oil, blue, purple, yellow, silo, rocket). Files go to `bench/campaigns/<name>/`.
 
+### In-game checks on a Steam install
+
+`tests/live_checks.py` drives a real headless server over RCON (no player, no planner, no model calls). The test
+servers come from `scripts/instance.py`, which runs the install in `server/factorio` by default. On a machine with
+only a Steam copy of Factorio, name that install with `FACTORIO_SERF_INSTALL` (the folder holding `bin/` and `data/`):
+
+```
+export FACTORIO_SERF_INSTALL=~/.local/share/Steam/steamapps/common/Factorio   # snap Steam: ~/snap/steam/common/.local/share/Steam/...
+.venv/bin/python scripts/instance.py newstage /tmp/serf-test/test.zip          # a fresh test map, biters off
+.venv/bin/python tests/live_checks.py --instance 61 --stage /tmp/serf-test/test.zip --only queue,abort
+```
+
+- **The variable:** only the install's `bin/` and `data/` are used. Unset, everything is as before (`server/factorio`).
+- **newstage:** writes a new map to the path you give it, so no save of yours is needed or touched. `queue` and `abort`
+  need nothing on the map; most other checks build near spawn, and some need the crew-test stage (Alex's server only).
+- **The slots:** instance K is its own folder `server/instances/K` (git-ignored), game port 34200+K and RCON 27100+K on
+  127.0.0.1, with a random password. Use slots 60-99, at most two at a time (61 and 62 on a desktop), and never two
+  runs on one slot: starting a slot stops whatever server holds it.
+- **Never point them at:** your own Factorio data folder (`~/.factorio`, or `~/snap/steam/common/.factorio` for snap
+  Steam: your saves, mods and config; `instance.py` refuses an install or a stage save there), a running game of yours, a shared server
+  (`/opt/factorio`) or its slots, or UDP port 27200, where your own serf app listens. Test servers never open Lua UDP
+  on 27200, and each is stopped by its own PID.
+
+The real app can talk to a test server too, over RCON only, so it never touches your app's UDP 27200:
+
+```
+.venv/bin/python scripts/instance.py start 62 /tmp/serf-test/test.zip      # prints rcon_port and password_file
+.venv/bin/python -m jev.cli play --rcon 127.0.0.1:27162 --password-file server/instances/62/rcon-password --no-think
+.venv/bin/python scripts/instance.py stop 62
+```
+
+The mod's `chat` op (RCON only) injects a line as if a player said it; `@serf help` is answered by code, with no model
+call, and every line the serf says lands in its log (`~/.local/state/jev/<time>/actor.jsonl`, kind `say`).
+
 ## Encoding lab
 
 Each lab replays Jev's decisions on hand-labelled cases, without starting the game:
