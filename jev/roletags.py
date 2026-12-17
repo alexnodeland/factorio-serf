@@ -1,9 +1,12 @@
 """Role tags: map tags whose text starts with `serf:<role>` tell the serfs what a place is for.
 
 The role word follows `serf:` with no space, any case, and ends at whitespace or the end of the text; anything after
-it is free text for people (`serf:mall main mall`). `serf:mallard` is not a mall. Only `mall` means something so far:
-the containers and machine outputs within MALL_RADIUS tiles of a `serf:mall` tag are the mall, and getting items
-looks there right after what logistic robots can bring (Runner.from_malls).
+it is free text for people (`serf:mall main mall`). `serf:mallard` is not a mall. Two roles mean something:
+- `mall`: the containers and machine outputs within MALL_RADIUS tiles of a `serf:mall` tag are the mall, and getting
+  items looks there right after what logistic robots can bring (Runner.from_malls).
+- `dump`: the containers within DUMP_RADIUS tiles of a `serf:dump` tag are the dump, where a serf puts the spares it
+  carries (Runner.tidy), nearest dump first, at any distance. A dump inside a mall is an "easy mall" (Martin): its
+  chests take spares and are fetched from like any mall chest. Mall chests with no dump over them never take spares.
 
 Tags are read with the mod's `tags` op, at most once a minute per planet, and nothing in a tag's text or position can
 break getting items: odd tags are skipped.
@@ -20,6 +23,8 @@ import time
 log = logging.getLogger("jev.roletags")
 
 MALL_RADIUS = 48      # the mall: everything within this many tiles of its tag (Martin: "make it a 48 radius")
+DUMP_RADIUS = 10      # the dump: the containers within this many tiles of its tag (Martin: "pretty small, like 10")
+ROLES = ("mall", "dump")  # the role words that mean something
 TTL = 60.0            # seconds a read of the tags is good for
 READ_LIMIT = 500      # tags asked for in a first read, nearest first; more are read when the planet has more
 ALL_LIMIT = 100000    # a sanity bound on a planet's tag count (a junk "total" in a reply), not a cap on malls
@@ -71,16 +76,16 @@ class RoleTags:
 
     def __init__(self, ttl: float = TTL):
         self.ttl = ttl
-        self._cache: dict = {}  # surface -> (time read, [mall places])
+        self._cache: dict = {}  # surface -> (time read, {role: [places]})
         self._made: dict = {}   # (surface, mall x, mall y) -> (time scanned, {recipe: [(x, y), ...]})
 
-    async def malls(self, g, at, surface: str | None = None) -> list[dict]:
-        """The malls on the serf's planet, nearest to `at` first, each {x, y, text, d}. [] when there are none or
-        the tags can't be read (an old mod, a lost reply): getting items then goes on as without malls."""
+    async def _read(self, g, at, surface: str | None = None) -> dict:
+        """The planet's role places, {role: [{x, y, text}]} for each of ROLES, read at most once a minute. Every
+        role's place counts, however many tags the planet has: when the first read was cut short, all are read."""
         now = time.monotonic()
         hit = self._cache.get(surface)
         if hit is None or now - hit[0] >= self.ttl:
-            found: list[dict] = []
+            found: dict = {role: [] for role in ROLES}
             try:
                 kw = {"center": [float(at[0]), float(at[1])], "limit": READ_LIMIT}
                 r = await g.call("tags", **kw)
@@ -92,23 +97,36 @@ class RoleTags:
                     except (TypeError, ValueError):
                         total = 0
                     tags = r.get("tags")
-                    found = places(tags, "mall", surface)
+                    found = {role: places(tags, role, surface) for role in ROLES}
                     if isinstance(tags, list) and len(tags) >= READ_LIMIT and total > len(tags):
                         try:
                             r2 = await g.call("tags", **{**kw, "limit": min(total, ALL_LIMIT)})
                             if isinstance(r2, dict) and isinstance(r2.get("tags"), list):
-                                found = places(r2["tags"], "mall", surface)
+                                found = {role: places(r2["tags"], role, surface) for role in ROLES}
                         except Exception as e:  # noqa: BLE001
                             log.info("full tags read failed (%r): only the nearest %d tags looked at", e, len(tags))
             except Exception as e:  # noqa: BLE001
-                log.info("tags read failed (%r): no malls for now", e)
+                log.info("tags read failed (%r): no malls or dumps for now", e)
             hit = (now, found)
             self._cache[surface] = hit
-        out = []
-        for m in hit[1]:
-            out.append({**m, "d": math.hypot(m["x"] - float(at[0]), m["y"] - float(at[1]))})
+        return hit[1]
+
+    @staticmethod
+    def _nearest(found: list, at) -> list[dict]:
+        out = [{**m, "d": math.hypot(m["x"] - float(at[0]), m["y"] - float(at[1]))} for m in found]
         out.sort(key=lambda m: m["d"])
-        return out  # every mall, at any distance (Martin's Q2: "All malls first")
+        return out
+
+    async def malls(self, g, at, surface: str | None = None) -> list[dict]:
+        """The malls on the serf's planet, nearest to `at` first, each {x, y, text, d}. [] when there are none or
+        the tags can't be read (an old mod, a lost reply): getting items then goes on as without malls."""
+        # every mall, at any distance (Martin's Q2: "All malls first")
+        return self._nearest((await self._read(g, at, surface)).get("mall") or [], at)
+
+    async def dumps(self, g, at, surface: str | None = None) -> list[dict]:
+        """The dumps (serf:dump tags) on the serf's planet, nearest to `at` first, each {x, y, text, d}: where tidy
+        puts spares, at any distance. [] when there are none or the tags can't be read (tidy is then as before)."""
+        return self._nearest((await self._read(g, at, surface)).get("dump") or [], at)
 
     async def makers(self, g, mall: dict, recipe: str, surface: str | None = None) -> list[tuple[float, float]]:
         """Where inside this mall a machine has `recipe` set: [(x, y)], nearest the tag first ([] when none, or the
@@ -216,3 +234,36 @@ def planner_words(malls: list[dict]) -> str:
             "crafting from plates, for anything a mall holds. For something a mall makes but has run out of, a fetch "
             "of it waits at that mall for its output before mining anything: prefer that to mining, and mine only "
             "as the last resort.")
+
+
+def dump_words(dumps: list[dict], malls: list[dict] | None = None) -> str:
+    """The order text's lines about the dumps: where each is (the [gps] of its tag) and what it's for, so an order
+    can say "put them in the dump". `dumps` is [{x, y, text, d}], nearest first; a dump within a mall's MALL_RADIUS
+    of its tag is said to be in that mall (an "easy mall"). "" with no dumps."""
+    lines = []
+    for m in dumps or []:
+        try:
+            x, y, d = float(m["x"]), float(m["y"]), float(m.get("d") or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        name = _label(m.get("text"))
+        called = f' "{name}"' if name else ""
+        inside = ""
+        for mall in malls or []:
+            try:
+                if math.hypot(float(mall["x"]) - x, float(mall["y"]) - y) <= MALL_RADIUS:
+                    inside = (f" (inside the mall at [gps={_gps(mall['x'])},{_gps(mall['y'])}]: what goes in is "
+                              "there for any serf to take)")
+                    break
+            except (KeyError, TypeError, ValueError):
+                continue
+        lines.append(f"- the dump{called} at [gps={_gps(x)},{_gps(y)}], {d:.0f} tiles from the character{inside}")
+    if not lines:
+        return ""
+    return ("\n\nDumps (map tags whose text starts with serf:dump; a dump is the chests within "
+            f"{DUMP_RADIUS} tiles of its tag, wherever it is on this planet): where spare items go.\n"
+            + "\n".join(lines)
+            + "\nWhen an order says \"put them in the dump\" (or to drop, store or get rid of what you carry), put "
+            f"them in a dump's chests: insert steps into chests within {DUMP_RADIUS} tiles of its tag (look there for "
+            "the chests), the nearest dump first. When pockets fill up mid-job, the actor already puts the spares in "
+            "the nearest dump with room, at any distance: don't plan trips to the dump just to make room.")

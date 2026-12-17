@@ -329,6 +329,17 @@ def mall_craft_plan(item: str, n: int, pocket: dict, mall: dict, recipes: dict) 
     return lo, takes, crafts
 
 
+TOOK_FOR = 600  # seconds: what a serf took from a mall or dump this recently isn't a spare for tidy (no loop)
+
+
+def _tidy_target(e) -> bool:
+    """Whether a scanned entity can take a tidy's spares: a container or a storage chest (not a provider chest: that's
+    a line's output) with at least 4 free slots."""
+    return isinstance(e, dict) and not e.get("ghost") and (e.get("free") or 0) >= 4 \
+        and (e.get("t") == "container" or e.get("n") == "storage-chest") \
+        and isinstance(e.get("x"), (int, float)) and isinstance(e.get("y"), (int, float))
+
+
 class Runner:
     def __init__(self, game: Game, log_fn=None):
         self.g = game
@@ -349,6 +360,7 @@ class Runner:
         self.mall_gave = False  # whether from_malls' last items came from a mall (else robots brought them)
         self._mall_trip = None  # (where it was, the malls) after a mall trip that left items short
         self._mall_gave_up: dict = {}  # item -> when a wait at a mall for it ran out (time.monotonic)
+        self._took: list = []  # (time.monotonic, surface, x, y, item, n): what takes and fetches took, from where
         self.mod_features: set | None = None  # what the mod's ping lists (None: not asked yet); the actor may set it
         self._features_t = -1e18  # when the ping last failed (asked again a minute later)
         self._belts_seen = None  # (time, surface, x, y, {item: {n, at, d}}): the last belt_search answer
@@ -415,6 +427,8 @@ class Runner:
         r = await self.g.run(action, timeout=timeout)
         self.log_fn({"t": t0, "kind": "act", "action": action, "ok": r.get("ok"), "msg": r.get("msg"),
                      "secs": round(time.time() - t0, 1)})
+        if r.get("ok") and action.get("op") in ("take", "fetch"):
+            self._note_took(action, r)
         if not r.get("ok") and "inventory" in str(r.get("msg")) and "full" in str(r.get("msg")) \
                 and retry and not getattr(self, "_tidying", False):
             # a full pocket breaks mining, taking and crafting (883 "inventory full" mines in an afternoon): make
@@ -467,32 +481,130 @@ class Runner:
         except Exception:  # noqa: BLE001
             return None
 
+    def _note_took(self, action: dict, r: dict) -> None:
+        """Remember what a take or fetch took and from which chest (tidy's no-loop guard): a take's "took 10 x, 5 y
+        from iron-chest" (the chest is the action's x,y), a fetch's "took 10 x from iron-chest at 1,2" (the mod names
+        its first four chests)."""
+        msg, got = str(r.get("msg") or ""), []
+        try:
+            if action.get("op") == "take":
+                x, y = float(action["x"]), float(action["y"])
+                m = re.search(r"took (.*?)(?: from |$)", msg)
+                for n, item in re.findall(r"(\d+) ([\w-]+)", m.group(1) if m else ""):
+                    got.append((x, y, item, int(n)))
+            else:
+                for n, item, x, y in re.findall(r"(\d+) ([\w-]+) from [\w-]+ at (-?[\d.]+),\s*(-?[\d.]+)", msg):
+                    got.append((float(x), float(y), item, int(n)))
+        except (KeyError, TypeError, ValueError):
+            return
+        if not got:
+            return
+        now, surf = time.monotonic(), getattr(self.g, "surface", None)
+        self._took = [t for t in self._took if now - t[0] < TOOK_FOR][-200:] + [(now, surf, *t) for t in got]
+
+    def _fresh_takes(self, surface, places: list) -> dict:
+        """{item: n} a serf took in the last TOOK_FOR seconds from a chest inside one of `places` ([(x, y, radius)]:
+        the malls and dumps). Those aren't spares: dumping them would undo the fetch (a serf took 7,300 gears from a
+        chest and tidied 7,200 straight back)."""
+        now, out = time.monotonic(), {}
+        for t, surf, x, y, item, n in self._took:
+            if now - t < TOOK_FOR and (surf == surface or surf is None or surface is None) \
+                    and any(math.hypot(x - px, y - py) <= pr for px, py, pr in places):
+                out[item] = out.get(item, 0) + n
+        return out
+
+    async def _dump_chests(self, dump: dict, tried: set) -> list:
+        """A dump's chests with room (containers and storage chests within DUMP_RADIUS of its tag), storage chests
+        first, then nearest the tag: [(x, y)]."""
+        from .roletags import DUMP_RADIUS
+        try:
+            dx, dy = float(dump["x"]), float(dump["y"])
+            sc = await self.g.scan(center=(dx, dy), radius=DUMP_RADIUS + 1)
+        except Exception as e:  # noqa: BLE001
+            log.info("dump scan failed: %r", e)
+            return []
+        ents = [e for e in (sc.get("ents") if isinstance(sc, dict) else None) or [] if isinstance(e, dict)
+                and _tidy_target(e) and math.hypot(e["x"] - dx, e["y"] - dy) <= DUMP_RADIUS + 1
+                and (e["x"], e["y"]) not in tried]
+        ents.sort(key=lambda e: (e.get("t") == "container", (e["x"] - dx) ** 2 + (e["y"] - dy) ** 2))
+        return [(e["x"], e["y"]) for e in ents]
+
     async def tidy(self, low: int = 10, want: int = 20, everything: bool = False) -> dict | None:
         """Pockets nearly full (fewer than `low` free slots): drop raw resources and the surplus of plates and
-        intermediates into a chest placed beside the character, until `want` slots are free. Fetching takes from
-        chests, so nothing is lost. A full inventory quietly breaks mining, taking and hand-crafting: five of eight
-        serfs were at 0 free slots after a night of campaigns (3,952 iron plates, 1,700 coal...)."""
+        intermediates into chests until `want` slots are free; `everything` (a hop) drops every item. Fetching takes
+        from chests, so nothing is lost. A full inventory quietly breaks mining, taking and hand-crafting: five of
+        eight serfs were at 0 free slots after a night of campaigns (3,952 iron plates, 1,700 coal...).
+        Where to: the dumps (serf:dump map tags) first, nearest first, at any distance; with no dump, or every dump
+        full (said in chat), chests near the serf, else new ones beside it. A mall's chests never take spares unless
+        a dump is over them (an "easy mall"), and what was taken from a mall or dump in the last TOOK_FOR seconds
+        isn't a spare (no fetch-then-dump loop). With no dump or mall tag, it's as it always was."""
         free = await self.free_slots()
         if free is None or (free >= low and not everything):
             return None
         inv = await self.refresh_inventory()
-        if everything:  # every item, buildings too (hop: only empty-handed)
-            dump = sorted(inv.items(), key=lambda t: -t[1])
-        else:
-            dump = sorted(((k, n - self.KEEP[k]) for k, n in inv.items() if k in self.KEEP and n > self.KEEP[k]),
-                          key=lambda t: -t[1])
-        if not dump:
-            return {"ok": False, "msg": f"{free} free slots and nothing to drop"}
         me = await self.g.me()
         x, y = me["position"]
-        # chests nearby with room first (a full pocket can't even craft a new chest); then new chests beside it.
-        # Storage chests before plain ones: robots take from those (30 Oct: a hop left 2,801 items in iron chests,
-        # and the robot requests after it couldn't use them). A storage chest set to another item refuses the insert.
-        sc = await self.g.scan(center=(x, y), radius=32)
-        targets = [[e["x"], e["y"]] for e in sorted(
-            (e for e in (sc.get("ents") or []) if not e.get("ghost") and (e.get("free") or 0) >= 4
-             and (e.get("t") == "container" or e.get("n") == "storage-chest")),  # not a provider: a line's output
-            key=lambda e: (e.get("t") == "container", (e["x"] - x) ** 2 + (e["y"] - y) ** 2))[:6]]
+        surface = getattr(self.g, "surface", None) or me.get("surface")
+        from .roletags import DUMP_RADIUS, MALL_RADIUS, _gps
+        try:
+            malls = await self.roletags.malls(self.g, (x, y), surface)
+            dumps = await self.roletags.dumps(self.g, (x, y), surface)
+        except Exception as e:  # noqa: BLE001
+            log.info("tidy: role tags unreadable (%r): no malls or dumps", e)
+            malls, dumps = [], []
+        if everything:  # every item, buildings too (hop: only empty-handed, so nothing is held back)
+            dump = sorted(inv.items(), key=lambda t: -t[1])
+        else:
+            fresh = self._fresh_takes(surface, [(m["x"], m["y"], MALL_RADIUS + 1) for m in malls]
+                                      + [(d["x"], d["y"], DUMP_RADIUS + 1) for d in dumps]) if malls or dumps else {}
+            dump = sorted(((k, n - self.KEEP[k] - fresh.get(k, 0)) for k, n in inv.items()
+                           if k in self.KEEP and n > self.KEEP[k] + fresh.get(k, 0)), key=lambda t: -t[1])
+        if not dump:
+            return {"ok": False, "msg": f"{free} free slots and nothing to drop"}
+
+        def in_dump(px, py):
+            return any(math.hypot(px - d["x"], py - d["y"]) <= DUMP_RADIUS + 1 for d in dumps)
+
+        def mall_only(e):  # a mall's chest with no dump over it: never a tidy target (it's for fetching)
+            return any(math.hypot(e["x"] - m["x"], e["y"] - m["y"]) <= MALL_RADIUS + 1 for m in malls) \
+                and not in_dump(e["x"], e["y"])
+
+        pending = list(dumps)  # dumps not looked at yet, nearest first
+        tried: set = set()     # chests already used up (full)
+        targets: list = []     # [(x, y, timeout, which dump or None)]
+        local = False          # whether the chests near the serf have been looked at (no dump, or every dump full)
+        said_full = False
+        unreached = ""         # why a dump chest refused for a reason other than being full (no path...)
+
+        async def refill():
+            nonlocal local, said_full
+            while not targets and pending:
+                d = pending.pop(0)
+                walk = 240 + float(d.get("d") or 0) / 4  # the insert walks there first
+                targets.extend((cx, cy, walk, id(d)) for cx, cy in await self._dump_chests(d, tried))
+            if targets or local:
+                return
+            local = True
+            if dumps and not said_full:
+                said_full = True
+                gps = " ".join(f"[gps={_gps(d['x'])},{_gps(d['y'])}]" for d in dumps[:4])
+                why = (f"Couldn't put spares in the dump {gps} ({unreached[:100]}), and the rest is full"
+                       if unreached else
+                       "The dump " + gps + " is full" if len(dumps) == 1 else "Every dump is full (" + gps + ")")
+                try:
+                    await self.g.say(why + ": putting spares in a chest here instead.")
+                except Exception as e:  # noqa: BLE001
+                    log.info("tidy: say failed: %r", e)
+            # chests nearby with room first (a full pocket can't even craft a new chest); then new chests beside it.
+            # Storage chests before plain ones: robots take from those (30 Oct: a hop left 2,801 items in iron
+            # chests, and the robot requests after it couldn't use them). A storage chest set to another item
+            # refuses the insert.
+            sc = await self.g.scan(center=(x, y), radius=32)
+            targets.extend((e["x"], e["y"], 240, None) for e in sorted(
+                (e for e in (sc.get("ents") or []) if _tidy_target(e) and not mall_only(e)
+                 and (e["x"], e["y"]) not in tried),
+                key=lambda e: (e.get("t") == "container", (e["x"] - x) ** 2 + (e["y"] - y) ** 2))[:6])
+
         made, moved, used = 0, {}, []
         carried = next((c for c in ("storage-chest", "steel-chest", "iron-chest", "wooden-chest") if inv.get(c)),
                        None)
@@ -500,6 +612,7 @@ class Runner:
         can_make = free >= 1 or carried is not None
         for item, n in dump:
             while n > 0:
+                await refill()
                 if not targets:
                     if made >= 3 or not can_make:
                         break
@@ -514,29 +627,43 @@ class Runner:
                         can_make = False
                         break
                     made += 1
-                    targets.append(spot)
+                    targets.append((spot[0], spot[1], 240, None))
                 have = (await self.refresh_inventory()).get(item, 0)
                 n = min(n, have)  # crafting a chest may have used some (iron plates)
                 if n <= 0:
                     break
-                r = await self._act({"op": "insert", "x": targets[0][0], "y": targets[0][1], "item": item,
-                                     "count": n})
+                tx, ty, walk, which = targets[0]
+                r = await self._act({"op": "insert", "x": tx, "y": ty, "item": item, "count": n}, timeout=walk)
                 put = have - (await self.refresh_inventory()).get(item, 0)
                 if put > 0:
                     moved[item] = moved.get(item, 0) + put
                     n -= put
-                    if targets[0] not in used:
-                        used.append(list(targets[0]))
+                    if [tx, ty] not in used:
+                        used.append([tx, ty])
+                if r.get("cancelled"):
+                    n = 0
+                    break
                 if not r.get("ok") or put <= 0 or n > 0:
+                    tried.add((tx, ty))
                     targets.pop(0)  # that chest is full
+                    msg = str(r.get("msg") or "")
+                    if which is not None and put <= 0 and (r.get("timeout") or any(
+                            k in msg for k in ("no path", "stuck at", "couldn't be reached", "timed out"))):
+                        # not a full chest (nor one filtered to another item): the dump can't be reached, so not its
+                        # other chests either
+                        unreached = unreached or msg
+                        targets[:] = [t for t in targets if t[3] != which]
             free = await self.free_slots()
             if free is not None and free >= want and not everything:
                 break
         chests = made
+        dumped = sum(1 for c in used if in_dump(*c)) if dumps else 0
         self.log_fn({"t": time.time(), "kind": "tidy", "moved": moved, "chests": chests, "free_after": free,
-                     "at": used})
-        return {"ok": True, "msg": f"put {sum(moved.values())} items in {len(used)} chest(s) ({chests} new); {free} "
-                                   "slots free", "at": used}
+                     "at": used, "dumps": len(dumps), "in_dump": dumped, "dump_full": said_full})
+        return {"ok": True, "msg": f"put {sum(moved.values())} items in {len(used)} chest(s) ({chests} new"
+                                   + (f"; {dumped} in the dump" if dumped else "")
+                                   + (", the dump was full" if said_full else "") + f"); {free} slots free",
+                "at": used}
 
     ESCAPE_THROUGH = ("transport-belt", "underground-belt", "splitter", "pipe", "pipe-to-ground", "electric-pole",
                       "inserter", "container", "wall", "furnace", "mining-drill", "simple-entity", "tree")

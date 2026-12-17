@@ -1242,6 +1242,23 @@ class Actor(FastPaths):
             self.log({"kind": "error", "where": "malls_words", "error": repr(e)})
             return ""
 
+    async def _dumps_words(self) -> str:
+        """The order text's lines on the dumps (serf:dump map tags on this planet, any distance): where each is, so an
+        order can say "put them in the dump". "" with no dump, or when they can't be read."""
+        from .roletags import dump_words
+        try:
+            me = await self.g.me()
+            pos = [float(v) for v in (me.get("position") or (0, 0))[:2]]
+            surface = getattr(self.g, "surface", None) or me.get("surface")
+            rt = self.runner.roletags
+            dumps = await rt.dumps(self.g, pos, surface)
+            if not dumps:
+                return ""
+            return dump_words(dumps, await rt.malls(self.g, pos, surface))
+        except Exception as e:  # noqa: BLE001
+            self.log({"kind": "error", "where": "dumps_words", "error": repr(e)})
+            return ""
+
     async def _learn(self, ev: dict) -> None:
         """Teach serf (a player's blueprint or book: the toolbar button, Ctrl+Shift+T or /serf learn): each blueprint
         into the learned designs (jev/blueprints.py), which a stamp step builds by name (live test: nothing handled
@@ -2237,6 +2254,7 @@ class Actor(FastPaths):
         if o.focus:
             text += await self._tags_near(o.focus)
         text += await self._malls_words()  # every order, wherever it is: the planner takes from the malls first
+        text += await self._dumps_words()  # and where spares go ("put them in the dump")
         if o.focus:
             # the area around each point the order names (far-apart ones get their own summary), so the thinker can
             # usually plan without a look of its own
