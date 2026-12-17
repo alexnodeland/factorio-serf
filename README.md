@@ -234,6 +234,9 @@ export FACTORIO_SERF_INSTALL=~/.local/share/Steam/steamapps/common/Factorio   # 
 - **The variable:** only the install's `bin/` and `data/` are used. Unset, everything is as before (`server/factorio`).
 - **newstage:** writes a new map to the path you give it, so no save of yours is needed or touched. `queue` and `abort`
   need nothing on the map; most other checks build near spawn, and some need the crew-test stage (Alex's server only).
+- **The try-outs:** `mallfar`, `mallpart`, `mallplanner`, `mallwait` (malls, `serf:mall` tags) and `beltfar`,
+  `beltnone` (grabbing off belts with `belt_search`) build their own fixture far from spawn and run on a newstage map,
+  with no model calls. `mallwait` waits out the real 3-minute mall wait, so it takes about 4 minutes.
 - **The slots:** instance K is its own folder `server/instances/K` (git-ignored), game port 34200+K and RCON 27100+K on
   127.0.0.1, with a random password. Use slots 60-99, at most two at a time (61 and 62 on a desktop), and never two
   runs on one slot: starting a slot stops whatever server holds it.

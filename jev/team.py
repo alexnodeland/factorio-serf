@@ -303,7 +303,7 @@ class Team:
             taken = set(self.actors)
         first = self.wanted if not self.actors else None
         name = serf_name(asked or first, self.hub.you or ev.get("player") or "", taken)
-        # the words after the name (mod 0.4.3+): a model word sets the model, any other word is the profile, given
+        # the words after the name (mod 0.4.5+): a model word sets the model, any other word is the profile, given
         # just as "@<serf> profile <name>" gives it (an older mod sends none, and the add is exactly as before)
         models, words = sort_words(ev.get("words"), model)
         model = models[0] if models else None
