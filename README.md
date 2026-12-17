@@ -62,8 +62,12 @@ Talk to it with `@serf`, for example:
 - `@serf swap the belts on the line at [gps=..] for red ones`
 - `@serf set up an iron mine on the patch at [gps=..] and belt the ore to [gps=..]`
 - `@serf two more just like it at [gps=..] and [gps=..]`
+- `@serf catch 20 fish` (or `go fishing`, `bring me some fish`)
 
-None of these need the planner: Sonnet reads the order (a few seconds) and code does it. Anything it isn't sure of
+None of these need the planner: Sonnet reads the order (a few seconds) and code does it. A fishing order is read by
+code alone: the serf walks to the nearest water with fish (within 256 tiles) and catches the raw fish asked for (20
+with no number; each fish gives 5) from the shore, says what it caught, and hands them over when asked to bring them.
+Raw fish any other job needs comes from storage first, then by fishing. Anything it isn't sure of
 goes to the planner, which also looks over what the actor built by itself when it has nothing else to do. A plan that
 doesn't get there sends the next one at max thinking effort. Add `--no-think` to run with Sonnet and code only (also
 what happens when Opus hits a usage limit): chat then follows plain rules (a line with `@serf` is an order, "stop"
@@ -91,6 +95,13 @@ comes, and says in chat what it's waiting for. Only then does it mine (or report
 mall that doesn't make the item is no reason to wait, and a mall that gave nothing in its 3 minutes isn't waited on
 again for that item for 5 minutes. Tags are read at most once a minute, and other `serf:` words mean nothing yet.
 With no `serf:mall` tag nothing changes. This needs no new mod.
+
+**Marked for removal:** things you mark with a deconstruction planner, it can find and pick up. `@serf clean up the
+items marked for removal, put them in the mall` works: its planner looks up where the marked things are (how many,
+in groups, with each one's position), picks up every marked thing in an area with what's inside, however many there
+are, and never anything that isn't marked, then puts the items where you said. The same lookup finds ghosts
+(planned buildings). With no place named it searches a few hundred tiles around the serf, not the whole planet. This
+needs no new mod.
 
 It also answers game questions from this game's own recipes and the Factorio wiki: `@serf how do I make plastic?`,
 `@serf what's on vulcanus?`. With mod 0.4.1 the answer opens in a window you can scroll and copy from (older mods: a
@@ -238,10 +249,12 @@ export FACTORIO_SERF_INSTALL=~/.local/share/Steam/steamapps/common/Factorio   # 
 - **newstage:** writes a new map to the path you give it, so no save of yours is needed or touched. `queue` and `abort`
   need nothing on the map; most other checks build near spawn, and some need the crew-test stage, a save that isn't in this repo.
 - **The try-outs:** `mallfar`, `mallpart`, `mallplanner`, `mallwait` (malls, `serf:mall` tags) and `beltfar`,
-  `beltnone` (grabbing off belts with `belt_search`) build their own fixture far from spawn and run on a newstage map,
-  with no model calls. `mallwait` waits out the real 3-minute mall wait, so it takes about 4 minutes.
+  `beltnone` (grabbing off belts with `belt_search`) and `pickmarked` (picking up 42 furnaces marked for removal,
+  past the 40 one lookup lists, and none of the unmarked ones beside them) build their own fixture far from spawn and
+  run on a newstage map, with no model calls. `mallwait` waits out the real 3-minute mall wait, so it takes about 4
+  minutes.
 - **The slots:** instance K is its own folder `server/instances/K` (git-ignored), game port 34200+K and RCON 27100+K on
-  127.0.0.1, with a random password. Use slots 60-99, at most two at a time (61 and 62 on a desktop), and never two
+  127.0.0.1, with a random password. Use slots 60-69 (`live_checks.py` takes no other), at most two at a time (61 and 62 on a desktop), and never two
   runs on one slot: starting a slot stops whatever server holds it.
 - **Never point them at:** your own Factorio data folder (`~/.factorio`, `~/snap/steam/common/.factorio` for snap
   Steam, or `~/Library/Application Support/factorio` on a Mac: your saves, mods and config; `instance.py` refuses an

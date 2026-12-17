@@ -4145,6 +4145,361 @@ def test_planner_prefers_belts():
           len(hit) == 1, hit)
 
 
+class _ZoneGame:
+    """Answers the mod's zone op (40 marked things, 8 ghost positions per box at most), network, self."""
+    name = "serf"
+
+    def __init__(self, marked=(), ghosts=(), pos=(0.0, 0.0)):
+        self.marked, self.ghosts, self.pos, self.zones = list(marked), list(ghosts), pos, 0
+
+    async def me(self):
+        return {"position": list(self.pos)}
+
+    async def call(self, op, timeout=30, **kw):
+        if op == "self":
+            return {"position": list(self.pos)}
+        if op == "network":
+            return {"networks": [], "ghosts": len(self.ghosts), "marked_for_deconstruction": len(self.marked)}
+        if op == "zone":
+            self.zones += 1
+            x1, x2 = sorted((kw["x1"], kw["x2"]))
+            y1, y2 = sorted((kw["y1"], kw["y2"]))
+            inb = lambda p: x1 <= p[1] <= x2 and y1 <= p[2] <= y2  # noqa: E731
+            m, g = [t for t in self.marked if inb(t)], [t for t in self.ghosts if inb(t)]
+            by = {}
+            for t in g:
+                by[t[0]] = by.get(t[0], 0) + 1
+            return {"ghosts": len(g), "by_name": by,
+                    "ghost_at": [[t[1], t[2]] for t in g[:8]],
+                    "blockers": [{"name": t[0], "p": [t[1], t[2]]} for t in m[:40]]}
+        return {}
+
+
+def test_marked_tool():
+    """The planner tool `marked` says where things marked for removal are: every one past the 40 a zone lookup lists,
+    each once, in groups with how many, only marked things; around the serf with no spot. what=ghosts does the same
+    for ghosts, with their exact count."""
+    import asyncio
+    import re
+    from jev.actor import Actor, cluster_points, sweep_zone
+
+    def tool(g, args):
+        async def run():
+            a = Actor(g, None, Path(_tempfile.mkdtemp()), "serf", think=False)
+            return await a._thinker_tools()["marked"](args)
+        return asyncio.run(run())
+
+    def pts(text):
+        return re.findall(r"\[gps=(-?[\d.]+),(-?[\d.]+)\]", text)
+    block = [("stone-furnace", x + 0.5, y + 0.5) for x in range(10, 13) for y in range(20, 45)]  # 75: two lookups' worth
+    far = [("wooden-chest", 300.5, 300.5)]
+    g = _ZoneGame(block + far, pos=(0, 0))
+    out = tool(g, {"x": 11, "y": 32, "radius": 30})
+    listed = pts(out)  # the spot asked about, the group's centre, then each thing
+    want = {(f"{x:g}", f"{y:g}") for _, x, y in block}
+    check("marked tool: 75 marked things past the 40 one lookup lists, each listed once, in one group",
+          out.startswith("75 marked for removal") and len(listed) == 2 + 75 and want <= set(listed)
+          and "1 group " in out and "wooden-chest" not in out and ("300.5", "300.5") not in listed, out[:400])
+    check("marked tool: says how many the planet has when more are further out", "76 on this planet" in out, out[:300])
+    out = tool(_ZoneGame(block, pos=(15, 25)), {})
+    check("marked tool: with no spot it looks around the serf", "of you at [gps=15,25]" in out
+          and out.startswith("75 marked"), out[:200])
+    out = tool(_ZoneGame(block), {"x": -200, "y": -200, "radius": 20})
+    check("marked tool: nothing there says so", out.startswith("nothing marked for removal"), out[:200])
+    gh = [("assembling-machine-1", 40.5 + i % 5, 40.5 + i // 5) for i in range(20)]
+    out = tool(_ZoneGame(block, gh), {"x": 40, "y": 40, "radius": 20, "what": "ghosts"})
+    check("marked tool: what=ghosts finds every ghost by position (past the 8 one lookup lists), and no marked thing",
+          out.startswith("20 ghosts") and len(pts(out)) == 2 + 20
+          and {(f"{x:g}", f"{y:g}") for _, x, y in gh} <= set(pts(out)) and "stone-furnace" not in out, out[:400])
+
+    # a lookup budget that runs out says "at least", never a wrong exact count
+    many = [("stone-furnace", x + 0.5, y + 0.5) for x in range(0, 30) for y in range(0, 30)]  # 900 in one block
+    sw = asyncio.run(sweep_zone(_ZoneGame(many).call, (-5, -5, 35, 35), "removal", max_calls=5))
+    check("marked sweep: out of lookups, the total is unknown and the boxes left are named",
+          sw["total"] is None and sw["full"] and sw["calls"] == 5, (sw["total"], sw["calls"], len(sw["full"])))
+    groups = cluster_points([("a", 0.5, 0.5), ("a", 5.5, 0.5), ("b", 100.5, 100.5)])
+    check("marked groups: near things share a group, far ones get their own, biggest first",
+          [c["n"] for c in groups] == [2, 1] and groups[0]["at"] == (3.0, 0.5), groups)
+
+
+class _PickGame(_ZoneGame):
+    """_ZoneGame plus the mod's positional mine (by name, refused for a building a player built unless force_pickup)
+    and a pocket. `unmarked` are things nobody marked; `refuse` names marked things the game won't let go of."""
+
+    def __init__(self, marked=(), unmarked=(), contents=None, refuse=(), room=10_000, pos=(0.0, 0.0)):
+        super().__init__(marked, pos=pos)
+        self.unmarked, self.contents, self.refuse, self.room = list(unmarked), dict(contents or {}), set(refuse), room
+        self.inv, self.mines = {}, []
+
+    async def me(self):
+        return {"position": list(self.pos), "inventory": dict(self.inv)}
+
+    async def run(self, a, timeout=None, **_):
+        if a.get("op") != "mine":
+            return {"ok": True, "msg": "ok"}
+        self.mines.append(dict(a))
+        at = lambda t: abs(t[1] - a["x"]) <= 0.8 and abs(t[2] - a["y"]) <= 0.8 and t[0] == a.get("name")  # noqa: E731
+        hit = [t for t in self.marked if at(t)] or [t for t in self.unmarked if at(t)]
+        if not hit:
+            return {"ok": False, "msg": f"nothing minable at {a['x']},{a['y']}"}
+        t = hit[0]
+        if not a.get("force_pickup"):
+            return {"ok": False, "msg": f"{t[0]} was built by martin; only pick it up if a human asked you to"}
+        if t[0] in self.refuse:
+            return {"ok": False, "msg": f"can't mine {t[0]}"}
+        if sum(self.inv.values()) >= self.room:
+            return {"ok": False, "msg": "inventory full"}
+        (self.marked if t in self.marked else self.unmarked).remove(t)
+        self.pos = (t[1], t[2])
+        for k, n in {t[0]: 1, **self.contents.get(t[0], {})}.items():
+            self.inv[k] = self.inv.get(k, 0) + n
+        return {"ok": True, "msg": f"mined 1 {t[0]}"}
+
+
+def test_pick_marked_step():
+    """The plan step pick_marked takes every marked thing in the area (past the 40 one zone lookup lists), contents
+    included, never an unmarked neighbour or a marked thing outside; with nothing marked it takes nothing and says
+    so; a thing the game won't give up is reported, and a full pocket stops it and says what to do."""
+    import asyncio
+    from jev.lint import lint
+    from jev.library import OPS
+    from jev.steps import Runner, describe
+    from jev.world import World
+
+    block = [("stone-furnace", x + 0.5, y + 0.5) for x in range(10, 13) for y in range(20, 45)]  # 75 marked
+    mine = [("stone-furnace", 14.5, y + 0.5) for y in range(28, 34)]  # 6 unmarked beside them
+    far = [("wooden-chest", 200.5, 200.5)]
+    g = _PickGame(block + far, mine, contents={"stone-furnace": {"iron-plate": 5}})
+    r = asyncio.run(Runner(g).run({"do": "pick_marked", "x": 11, "y": 32, "radius": 20}))
+    check("pick_marked: all 75 marked furnaces picked up with what they held, past the 40 one lookup lists",
+          r.get("ok") and r.get("picked") == 75 and g.inv == {"stone-furnace": 75, "iron-plate": 375}
+          and "75 things marked" in r["msg"] and "375 iron-plate" in r["msg"], (r, g.inv))
+    check("pick_marked: the unmarked furnaces beside them and the marked chest far off stay",
+          len(g.unmarked) == 6 and g.marked == far, (len(g.unmarked), g.marked))
+    check("pick_marked: every pick-up is by position and name, with force_pickup (marking it is the go-ahead)",
+          all(m.get("name") and m.get("force_pickup") for m in g.mines) and len(g.mines) == 75, len(g.mines))
+
+    g = _PickGame(block, mine)
+    r = asyncio.run(Runner(g).run({"do": "pick_marked", "x": -100, "y": -100, "radius": 10}))
+    check("pick_marked: nothing marked there takes nothing and says so", "nothing marked" in r.get("msg", "")
+          and not g.mines and len(g.marked) == 75, r)
+
+    g = _PickGame([("stone-furnace", 0.5, 0.5), ("cliff", 3.5, 3.5)], refuse={"cliff"})
+    r = asyncio.run(Runner(g).run({"do": "pick_marked", "x": 0, "y": 0}))
+    check("pick_marked: a marked thing the game won't give up is reported once, the rest is taken",
+          not r.get("ok") and r.get("picked") == 1 and "1 failed: cliff" in r["msg"]
+          and sum(1 for m in g.mines if m["name"] == "cliff") == 1, r)
+
+    g = _PickGame(block, room=10)
+    r = asyncio.run(Runner(g).run({"do": "pick_marked", "x": 11, "y": 32, "radius": 20}))
+    check("pick_marked: a full pocket stops it, says how many it took and to put things away",
+          not r.get("ok") and r.get("picked") == 10 and "put things away" in r["msg"] and len(g.mines) == 11, r)
+
+    check("pick_marked: described, known to the lesson filter, and lint wants its x and y",
+          "marked for removal" in describe({"do": "pick_marked", "x": 1, "y": 2}) and "pick_marked" in OPS
+          and not lint([{"do": "pick_marked", "x": 1, "y": 2, "radius": 30}], World({"ents": []}))
+          and any("malformed" in p for p in lint([{"do": "pick_marked"}], World({"ents": []}))))
+
+
+class _FishGame:
+    """A game with `fish` fish in water nearby (the mod's mine op name=fish: count = fish to catch, each gives 5
+    raw fish; it stops with what it caught when they run out) and `stored` raw fish in a chest (the fetch op)."""
+    name, surface = "serf", "nauvis"
+
+    def __init__(self, fish=0, stored=0, inv=None):
+        self.fish, self.stored, self.inv, self.ops = fish, stored, dict(inv or {}), []
+
+    async def me(self):
+        return {"position": [3.4, -7.6], "inventory": dict(self.inv), "surface": self.surface}
+
+    async def call(self, op, timeout=30, **kw):
+        if op == "tags":
+            return {"surface": self.surface, "tags": [], "total": 0}
+        return {}
+
+    async def run(self, a, timeout=None, **_):
+        self.ops.append(dict(a))
+        if a.get("op") == "fetch":
+            want = int(a.get("count") or 1) - self.inv.get(a.get("item"), 0)
+            n = min(max(0, want), self.stored) if a.get("item") == "raw-fish" else 0
+            self.stored -= n
+            self.inv[a["item"]] = self.inv.get(a["item"], 0) + n
+            ok = want <= n
+            return {"ok": ok, "msg": "fetched" if ok else f"can't get {a.get('count')} {a.get('item')}"}
+        if a.get("op") == "mine" and a.get("name") == "fish":
+            n = min(int(a.get("count") or 1), self.fish)
+            if n <= 0:
+                return {"ok": False, "msg": "nothing minable named fish found near 3.4,-7.6"}
+            self.fish -= n
+            self.inv["raw-fish"] = self.inv.get("raw-fish", 0) + 5 * n
+            return {"ok": True, "msg": f"mined {n} fish" + (", no more fish nearby" if n < int(a["count"]) else "")}
+        return {"ok": False, "msg": f"unexpected op {a.get('op')}"}
+
+
+def test_fish():
+    """Raw fish: the fish step catches until the serf carries `count` more (5 per fish, no more fish than needed);
+    no fish within reach fails cleanly and says so; too few says how many it caught; mine raw-fish means the same as
+    fish; getting raw fish takes storage first and fishes only for the rest; the planner and lint know the step."""
+    import asyncio
+    from jev.lint import lint
+    from jev.library import OPS
+    from jev.steps import Runner, describe
+    from jev.thinker import SYSTEM
+    from jev.world import World
+
+    mines = lambda g: [a for a in g.ops if a.get("op") == "mine"]  # noqa: E731
+    g = _FishGame(fish=10, inv={"raw-fish": 3})
+    r = asyncio.run(Runner(g).run({"do": "fish", "count": 12}))
+    check("fish step: catches until it carries 12 more raw fish, 3 fish for 12", r.get("ok") and g.inv["raw-fish"]
+          == 18 and [a["count"] for a in mines(g)] == [3], (r, g.inv, g.ops))
+    g = _FishGame(fish=0)
+    r = asyncio.run(Runner(g).run({"do": "fish", "count": 20}))
+    check("fish step: no fish within reach fails cleanly, saying there are no fish and where it looked",
+          not r.get("ok") and r.get("unobtainable") and "no fish within 256 tiles of 3,-8" in r["msg"]
+          and "unknown" not in r["msg"], r)
+    g = _FishGame(fish=2)
+    r = asyncio.run(Runner(g).run({"do": "fish"}))
+    check("fish step: too few fish says how many it caught (the default is 20 raw fish)",
+          not r.get("ok") and "caught 10 raw fish" in r["msg"] and g.inv["raw-fish"] == 10, r)
+    g = _FishGame(fish=10)
+    r = asyncio.run(Runner(g).run({"do": "mine", "name": "raw-fish", "count": 7}))
+    check("mine raw-fish: by the item, catches fish for 7 raw fish", r.get("ok") and g.inv["raw-fish"] == 10, r)
+    g = _FishGame(fish=10, stored=8)
+    r = asyncio.run(Runner(g).ensure("raw-fish", 20))
+    check("getting raw fish: the 8 in storage first, then 3 fish for the other 12", r.get("ok")
+          and g.stored == 0 and [a["count"] for a in mines(g)] == [3] and g.inv["raw-fish"] == 23, (r, g.ops))
+    g = _FishGame(fish=10, stored=50)
+    r = asyncio.run(Runner(g).ensure("raw-fish", 20))
+    check("getting raw fish: enough in storage catches none", r.get("ok") and not mines(g), g.ops)
+    check("fish step: described, known to the lesson filter and the planner's step list, and lint takes it",
+          "fish" in describe({"do": "fish", "count": 20}) and "fish" in OPS
+          and any(ln.strip().startswith("fish count") for ln in SYSTEM.splitlines())
+          and not lint([{"do": "fish", "count": 20}], World({"ents": []}))
+          and lint([{"do": "fish", "count": 0}], World({"ents": []})))
+
+
+def test_fishing_order_words():
+    """Code reads a fishing order: the raw fish wanted (20 with no number), and None for what isn't one."""
+    from jev.fastpaths import fishing_order
+    cases = {"@serf catch 10 fish": 10, "@serf go fishing": 20, "@serf get me some fish": 20,
+             "serf, catch 35 raw fish please": 35, "@serf fish for 40 raw-fish": 40, "@serf catch ten fish": 10,
+             "@serf can you catch a fish": 1, "@serf2 go fishing": 20, "@serf bring me a stack of fish": 100,
+             "@serf catch 99999 fish": 500, "@serf we need fish, 30 of them": 30, "@serf do some fishing": 20,
+             "@serf fishing time": 20, "@serf reel in 15 fish": 15,
+             "@serf build a fish farm": None, "@serf research fish breeding": None, "@serf how many fish do you have?": None,
+             "@serf make gears": None, "@serf build 8 furnaces": None, "@serf that's selfish": None,
+             "@serf put the fish in the chest at [gps=1,2]": None, "@serf automate fish": None,
+             # fishing among other jobs is the planner's (eval-fix): the fast path would fish and drop the rest
+             "@serf 1) catch 20 fish 2) build 8 furnaces": None, "@serf go fishing then build 10 drills": None,
+             "@serf get me 50 iron plates and some fish": None, "@serf catch 20 fish and build 8 furnaces": None,
+             "@serf go fishing before building drills": None,
+             # chatter about the catch is still a fishing order
+             "@serf catch 20 fish and bring them to me": 20, "@serf go fishing, then come back here": 20,
+             "@serf catch 20 fish please, thanks!": 20}
+    got = {k: fishing_order(k) for k in cases}
+    check("fishing order: code reads the raw fish wanted, 20 by default, and leaves other orders alone",
+          got == cases, {k: v for k, v in got.items() if v != cases[k]})
+
+
+class _FishActorGame(_FishGame):
+    """_FishGame for an Actor: chat lines it says, the status line, the insert-into-a-player op."""
+    away, empty, you = False, False, None
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.said, self.given = [], []
+
+    async def say(self, text):
+        self.said.append(text)
+
+    async def status(self, **kw):
+        pass
+
+    async def cancel(self, reason="", job=None):
+        pass
+
+    async def run(self, a, timeout=None, **kw):
+        if a.get("op") == "insert" and a.get("player"):
+            self.given.append((a["player"], a["item"], a["count"]))
+            self.inv[a["item"]] = self.inv.get(a["item"], 0) - a["count"]
+            return {"ok": True, "msg": "inserted"}
+        return await super().run(a, timeout, **kw)
+
+
+def test_fishing_order():
+    """A fishing order from chat runs in code: no planner request, no quick read (jev is None here, so any model call
+    would crash), the serf catches the raw fish asked for and says what it caught. "bring me" hands them over; no
+    fish says so and the order fails with that reason; a map spot or several jobs aren't the fast path's."""
+    import asyncio
+    from jev.actor import Actor, Order
+
+    class NoThinker:
+        def __init__(self):
+            self.asked = []
+
+        def ask(self, req):
+            self.asked.append(req)
+
+    def run(g, text, **kw):
+        async def go_():
+            a = Actor(g, None, Path(_tempfile.mkdtemp()), "serf", think=False)
+            a.thinker = NoThinker()
+            a.allow_projects = False
+            planned = []
+
+            async def no_plan(o, text):
+                planned.append(text)
+                return False
+            a._planned = no_plan
+            o = Order(1, text, "alex", "plan", [], **kw)
+            ok = await a._do_order(o)
+            return a, o, ok, planned
+        return asyncio.run(go_())
+
+    g = _FishActorGame(fish=10)
+    a, o, ok, planned = run(g, "@serf catch 10 fish")
+    mines = [x for x in g.ops if x.get("op") == "mine"]
+    check("fishing order: catches 10 raw fish (2 fish) with no planner, and says what it caught",
+          ok and g.inv.get("raw-fish") == 10 and [m["count"] for m in mines] == [2] and not planned
+          and not a.thinker.asked and any(s.startswith("done: caught 10 raw fish (2 fish)") for s in g.said)
+          and any("fishing for 10 raw fish" in s for s in g.said), (ok, g.inv, g.ops, g.said, planned))
+    g = _FishActorGame(fish=10)
+    a, o, ok, planned = run(g, "@serf go fishing")
+    check("fishing order: no number catches the default 20 raw fish", ok and g.inv.get("raw-fish") == 20, g.inv)
+    g = _FishActorGame(fish=10)
+    a, o, ok, planned = run(g, "@serf bring me 10 fish")
+    check("fishing order: 'bring me' hands the catch to the player", ok and g.given == [("alex", "raw-fish", 10)]
+          and "handed them to alex" in g.said[-1], (g.given, g.said))
+    g = _FishActorGame(fish=0)
+    a, o, ok, planned = run(g, "@serf catch 20 fish")
+    check("fishing order: no fish within reach fails, says so, and gives that as the reason; no planner",
+          not ok and "no fish within 256 tiles" in g.said[-1] and "no fish" in o.fail_reason and not planned,
+          (g.said, o.fail_reason, planned))
+    g = _FishActorGame(fish=10)
+    a, o, ok, planned = run(g, "@serf catch 20 fish and build 8 furnaces", multi=True)
+    check("fishing order: among other jobs it's the planner's", planned and not g.ops, (planned, g.ops))
+    # eval-fix: with no multi set by the chat reader (--no-think's rules reader rarely sets it), a numbered list or a
+    # compound order with fishing in it still goes to the planner: no catch, no "done", no wrong count
+    for text in ("@serf 1) catch 20 fish 2) build 8 furnaces", "@serf go fishing then build 10 drills",
+                 "@serf get me 50 iron plates and some fish"):
+        g = _FishActorGame(fish=10)
+        a, o, ok, planned = run(g, text)
+        check(f"fishing order: {text!r} with no multi flag is the planner's, not the fast path's",
+              planned and not ok and not any(x.get("op") == "mine" for x in g.ops) and not g.inv.get("raw-fish")
+              and not any(s.startswith("done: caught") for s in g.said), (planned, ok, g.ops, g.inv, g.said))
+    # the actor's own numbered-list check guards the path even if the reader let a numbered order through
+    import jev.actor as _actor_mod
+    real = _actor_mod.fishing_order
+    _actor_mod.fishing_order = lambda t: 20
+    try:
+        g = _FishActorGame(fish=10)
+        a, o, ok, planned = run(g, "@serf 1) catch 20 fish 2) build 8 furnaces")
+    finally:
+        _actor_mod.fishing_order = real
+    check("fishing order: the actor sends a numbered list to the planner before the fishing fast path",
+          planned and not any(x.get("op") == "mine" for x in g.ops), (planned, g.ops))
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

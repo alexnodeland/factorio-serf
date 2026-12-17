@@ -13,6 +13,7 @@ import re
 from typing import TYPE_CHECKING
 
 from . import craft, decide, quickbelt, quickbuild, quickcopy, quickmine
+from .steps import FISH_DEFAULT, FISH_EACH, FISH_ITEM
 from .thinker import Request
 from .world import fmt_xy
 
@@ -32,6 +33,66 @@ MACHINE_NAMES = re.compile(r"\b(assembling-machine-[123]|stone-furnace|steel-fur
 # an order for more than one plain belt from A to B: the planner's, not the quick belt path's
 BELT_SHAPE = re.compile(r"\blanes?\b|\bsplit|\bsplitters?\b|\balong\b|\bvia\b|\broute\b|\bthrough\b|\bexpress\b|"
                         r"\bred belt|\bblue belt|\bfast belt|\bturbo\b|\bboth\b", re.I)
+
+# Fishing orders (stage 10): code reads them, no model. "catch 20 fish", "go fishing", "get me some fish", "fish for
+# 30 raw fish". A number is raw fish wanted (FISH_DEFAULT with none); the serf catches them from the nearest water with
+# fish (steps.py catch_fish, the mod's mine op).
+FISHING = re.compile(
+    r"\bgo(?:es|ing)?\s+(?:and\s+)?fish(?:ing)?\b|\b(?:do|doing)\s+(?:some\s+|a\s+bit\s+of\s+)?fishing\b"
+    r"|\b(?:catch\w*|reel\w*\s+in)\b.{0,40}?\bfish(?:es)?\b"
+    r"|\b(?:get|bring|grab|fetch|gimme|give|need|want)\b.{0,30}?\bfish(?:es)?\b"
+    r"|^\W*fish(?:ing)?\b|\bfish\s+(?:for|some)\b", re.I)
+# not a catch: fish as a building, a research, an enemy, or a question about fish
+NOT_FISHING = re.compile(
+    r"\b(?:traps?|farms?|fisher(?:y|ies)|aquacultur\w*|agricultur\w*|automat\w*|research\w*|tech\w*|biters?|"
+    r"pentapods?|carcinis\w*|belt\w*|chests?|smelt\w*|craft\w*)\b"
+    r"|^\W*(?:how|did|do\s+you\s+have|have\s+you|what|where|why|when|is|are)\b", re.I)
+FISH_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+              "nine": 9, "ten": 10, "twelve": 12, "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+              "hundred": 100, "a hundred": 100, "a dozen": 12, "dozen": 12, "a stack of": 100, "a stack": 100}
+FISH_MAX = 500  # raw fish one order catches at most (100 fish)
+FISH_GIVE = re.compile(r"\b(?:bring|get|give|hand|fetch|grab)\s+(?:me|us)\b|\bgimme\b|\bto\s+me\b", re.I)
+# Fishing among other jobs ("go fishing then build 10 drills", "get me 50 iron plates and some fish", "1) catch 20
+# fish 2) build 8 furnaces") isn't a fishing order: the fast path would fish, drop the rest and call it done. The order
+# splits at these joins; a part without fish in it may only be chatter about the catch ("and bring them to me").
+FISH_PARTS = re.compile(r"(?:^|\s)\(?\d+[).](?=\s)|[,;&+]|\.(?=\s|$)|\b(?:and\s+then|then|and|after\s+that|afterwards|"
+                        r"also|plus|as\s+well\s+as|before|after|while|or)\b", re.I)
+FISH_WORD = re.compile(r"\bfish(?:es|ing)?\b|\braw[- ]fish\b", re.I)
+FISH_CHATTER = {"please", "pls", "plz", "thanks", "thank", "thx", "ty", "now", "me", "us", "them", "they", "it", "those",
+                "these", "to", "here", "there", "back", "come", "bring", "give", "hand", "gimme", "the", "a", "an",
+                "some", "for", "of", "ok", "okay", "serf", "mate", "buddy", "too", "would", "could", "can", "you",
+                "quick", "quickly", "asap", "soon", "over", "all", "i", "we", "need", "want", "get", "my", "our", "way",
+                "when", "done", "you're", "youre", "cheers", "if", "will", "ya", "yeah", "hey", "hi", "just", "more",
+                "few", "lots", "lot", "many", "much", "is", "be", "go", "head", "out"}
+
+
+def _other_jobs(t: str) -> bool:
+    """The order asks for something besides fish: a part of it, split at its joins, with no fish in it and words
+    other than chatter about the catch."""
+    for part in FISH_PARTS.split(t):
+        if not part or FISH_WORD.search(part):
+            continue
+        if any(w not in FISH_CHATTER for w in re.findall(r"[a-z']+", part.lower())):
+            return True
+    return False
+
+
+def fishing_order(text: str) -> int | None:
+    """Raw fish a fishing order wants (FISH_DEFAULT when it names no number), or None when the order isn't one: not
+    about catching fish, or fishing among other jobs (the planner's, with its fish step)."""
+    t = re.sub(r"\[[^\]]*\]", " ", re.sub(r"@\S+", " ", text or "")).strip()
+    if not FISHING.search(t) or NOT_FISHING.search(t) or _other_jobs(t):
+        return None
+    words = "|".join(sorted((re.escape(k) for k in FISH_WORDS), key=len, reverse=True))
+    m = (re.search(r"(\d+)\s*(?:x\s*)?(?:raw[- ]?)?fish", t, re.I)
+         or re.search(rf"\b({words})\s+(?:raw[- ]?)?fish", t, re.I))
+    if m:
+        v = m.group(1).lower()
+        n = int(v) if v.isdigit() else FISH_WORDS[v]
+    else:
+        nums = re.findall(r"\b(\d+)\b", t)
+        n = int(nums[0]) if len(nums) == 1 else FISH_DEFAULT
+    return min(max(1, n), FISH_MAX)
 
 
 class FastPaths:
@@ -404,6 +465,39 @@ class FastPaths:
         except Exception as e:  # noqa: BLE001
             self.log({"kind": "error", "where": "quick_research", "error": repr(e)})
             return False
+
+    async def _quick_fish(self, o: Order, want: int) -> bool:
+        """A fishing order (fishing_order): code only, no model and no planner. The serf catches fish from the
+        nearest water with fish until it carries `want` more raw fish, says what it caught, and hands them over when
+        the order asks for them ("bring me 20 fish"). No fish within reach: it says so and the order fails."""
+        fish = -(-want // FISH_EACH)
+        await self.starting(o, f"fishing for {want} raw fish ({fish} fish)")
+        r = await self.runner.run({"do": "fish", "count": want})
+        got = int(r.get("got") or 0)
+        self.log({"kind": "quick_fish", "order": o.id, "want": want, "ok": bool(r.get("ok")), "got": got,
+                  "msg": str(r.get("msg") or "")[:300]})
+        if o.status == "cancelled" or r.get("cancelled"):
+            return False
+        gave = ""
+        give = (got > 0 and FISH_GIVE.search(o.text) and o.speaker not in (self.name, "planner", "project")
+                and o.via not in ("serf", "remote"))
+        if give:
+            h = await self.runner._act({"op": "insert", "player": o.speaker, "item": FISH_ITEM, "count": got},
+                                       timeout=180)
+            self.log({"kind": "deliver", "order": o.id, "item": FISH_ITEM, "n": got, "ok": h.get("ok"),
+                      "msg": h.get("msg")})
+            gave = (f", handed them to {o.speaker}" if h.get("ok") else
+                    f"; handing them to {o.speaker} didn't work ({str(h.get('msg') or '')[:120]}), so I have them")
+        if r.get("ok"):
+            self.metrics["fast_path"] += 1
+            if not gave:
+                have = (await self.runner.refresh_inventory()).get(FISH_ITEM, 0)
+                gave = f", I carry {have}"
+            await self.say(f"done: caught {got} raw fish ({got // FISH_EACH} fish){gave}")
+            return True
+        o.fail_reason = str(r.get("msg") or "couldn't catch fish")[:300]
+        await self.say(f"{o.fail_reason}{gave}")
+        return False
 
     async def _quick_belt(self, o: Order) -> bool | str | None:
         """Belt items from one named place to another (jev/quickbelt.py): Jev says it's that kind of order, code

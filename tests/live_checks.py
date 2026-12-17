@@ -2857,8 +2857,53 @@ return true""")
         await _belt_cleanup(L, X0, Y0)
 
 
+async def chk_pick_marked(L: Live, state: dict):
+    """Stage 12 (#899): pick_marked picks up exactly the things a deconstruction order marked, past the 40 one zone
+    lookup lists, contents included: 42 marked stone furnaces holding 5 coal each, and 4 unmarked furnaces
+    inside the same square stay."""
+    g = L.g
+    x0, y0 = await L.site(19, 13)
+    held = await L.ev(f"""local s, f, c = game.surfaces.nauvis, game.forces.player, storage.agents['serf'].char
+for i = 0, 6 do for j = 0, 5 do
+  local e = s.create_entity {{ name = 'stone-furnace', position = {{ {x0} + 1 + 2 * i, {y0} + 1 + 2 * j }}, force = f }}
+  e.insert {{ name = 'coal', count = 5 }}
+  e.order_deconstruction(f)
+end end
+for j = 0, 3 do
+  s.create_entity {{ name = 'stone-furnace', position = {{ {x0} + 17, {y0} + 1 + 2 * j }}, force = f }}
+end
+c.teleport {{ {x0} + 7, {y0} + 14 }}
+c.get_main_inventory().clear()
+local n = 0
+for _, e in pairs(s.find_entities_filtered {{ area = {{ {{ {x0}, {y0} }}, {{ {x0} + 19, {y0} + 13 }} }}, name = 'stone-furnace' }}) do
+  n = n + e.get_item_count('coal')
+end
+return n""")
+    area = f"area = {{ {{ {x0}, {y0} }}, {{ {x0} + 19, {y0} + 13 }} }}"
+    count = (f"local s = game.surfaces.nauvis local m, u = 0, 0 for _, e in pairs(s.find_entities_filtered {{ {area}, "
+             f"name = 'stone-furnace' }}) do if e.to_be_deconstructed() then m = m + 1 else u = u + 1 end end "
+             f"return {{ m, u }}")
+    before = await L.ev(count)
+    t0 = time.monotonic()
+    r = await Runner(g).run({"do": "pick_marked", "x": x0 + 9, "y": y0 + 6, "radius": 12})
+    secs = round(time.monotonic() - t0)
+    left = await L.ev(count)
+    have = await L.ev("local c = storage.agents['serf'].char return { c.get_item_count('stone-furnace'), "
+                      "c.get_item_count('coal') }")
+    check("pickmarked: the fixture has 42 marked furnaces holding 210 coal, and 4 unmarked ones",
+          before == [42, 4] and held == 210, (before, held))
+    check("pickmarked: all 42 marked furnaces picked up (past the 40 one lookup lists), contents and all",
+          r.get("ok") and left and left[0] == 0 and have == [42, 210], (str(r.get("msg"))[:200], left, have, secs))
+    check("pickmarked: the 4 unmarked furnaces in the same square stay", left and left[1] == 4, left)
+    r2 = await Runner(g).run({"do": "pick_marked", "x": x0 + 9, "y": y0 + 6, "radius": 12})
+    check("pickmarked: run again, nothing marked is left there, it takes nothing and says so",
+          r2.get("picked") == 0 and "nothing marked" in str(r2.get("msg")), r2)
+    await L.ev("storage.agents['serf'].char.get_main_inventory().clear() return true")
+
+
 CHECKS = {"mod041": chk_mod041, "escaperock": chk_escape_rocks, "progress": chk_progress, "ghosts": chk_ghost_dedup, "boilers": chk_boilers, "queue": chk_queue,
-          "abort": chk_abort, "escape": chk_escape, "launch": chk_launch, "pocket": chk_full_pocket, "orphan": chk_orphan, "stall": chk_craft_stall, "positional": chk_positional, "contents": chk_mine_contents, "routewhy": chk_route_why, "detour": chk_route_detour, "routepocket": chk_route_pocket, "fetchfar": chk_fetch_far, "ugpair": chk_ug_pair, "fluidmix": chk_fluid_mix, "treeclear": chk_tree_clear, "waitresearch": chk_wait_research, "fluidports": chk_fluid_ports, "fluidports2": chk_fluid_ports2, "longcraft": chk_long_craft, "rate": chk_rate, "chunks": chk_chunks, "bus": chk_bus, "rowext": chk_row_extend, "busadopt": chk_bus_adopt, "porttaken": chk_fluid_port_taken, "beltend": chk_belt_end, "blockpipe": chk_block_pipe, "clearguard": chk_clear_guard, "clearworking": chk_clear_working, "pipegap": chk_pipe_gap, "auditlacks": chk_audit_lacks, "endref": chk_end_ref, "splitstart": chk_split_start, "powerbig": chk_power_big, "oreleft": chk_ore_left, "busfeed": chk_bus_feed, "tapopp": chk_tap_opposite, "pipes": chk_fluid_trace, "longpipe": chk_long_pipe, "supply": chk_supply, "supplyfar": chk_supply_far, "supplysilo": chk_supply_silo, "supplylines": chk_supply_lines, "supplylds": chk_supply_lds, "supplywalled": chk_supply_walled, "leavejoin": chk_leave_join, "capture": chk_capture, "hop": chk_hop, "learn": chk_learn, "storagefilter": chk_storage_filter, "board": chk_board, "tags": chk_tags, "sweep": chk_sweep, "request": chk_request, "requestwalk": chk_request_walk, "stockbots": chk_stock_bots, "fetchplanet": chk_fetch_planet, "wood": chk_wood, "escapemach": chk_escape_machines, "drillore": chk_drill_ore, "mallfar": chk_mall_far, "mallpart": chk_mall_part, "mallplanner": chk_mall_planner, "mallwait": chk_mall_wait, "beltfar": chk_belt_far, "beltnone": chk_belt_none}
+          "abort": chk_abort, "escape": chk_escape, "launch": chk_launch, "pocket": chk_full_pocket, "orphan": chk_orphan, "stall": chk_craft_stall, "positional": chk_positional, "contents": chk_mine_contents, "routewhy": chk_route_why, "detour": chk_route_detour, "routepocket": chk_route_pocket, "fetchfar": chk_fetch_far, "ugpair": chk_ug_pair, "fluidmix": chk_fluid_mix, "treeclear": chk_tree_clear, "waitresearch": chk_wait_research, "fluidports": chk_fluid_ports, "fluidports2": chk_fluid_ports2, "longcraft": chk_long_craft, "rate": chk_rate, "chunks": chk_chunks, "bus": chk_bus, "rowext": chk_row_extend, "busadopt": chk_bus_adopt, "porttaken": chk_fluid_port_taken, "beltend": chk_belt_end, "blockpipe": chk_block_pipe, "clearguard": chk_clear_guard, "clearworking": chk_clear_working, "pipegap": chk_pipe_gap, "auditlacks": chk_audit_lacks, "endref": chk_end_ref, "splitstart": chk_split_start, "powerbig": chk_power_big, "oreleft": chk_ore_left, "busfeed": chk_bus_feed, "tapopp": chk_tap_opposite, "pipes": chk_fluid_trace, "longpipe": chk_long_pipe, "supply": chk_supply, "supplyfar": chk_supply_far, "supplysilo": chk_supply_silo, "supplylines": chk_supply_lines, "supplylds": chk_supply_lds, "supplywalled": chk_supply_walled, "leavejoin": chk_leave_join, "capture": chk_capture, "hop": chk_hop, "learn": chk_learn, "storagefilter": chk_storage_filter, "board": chk_board, "tags": chk_tags, "sweep": chk_sweep, "request": chk_request, "requestwalk": chk_request_walk, "stockbots": chk_stock_bots, "fetchplanet": chk_fetch_planet, "wood": chk_wood, "escapemach": chk_escape_machines, "drillore": chk_drill_ore, "mallfar": chk_mall_far, "mallpart": chk_mall_part, "mallplanner": chk_mall_planner, "mallwait": chk_mall_wait, "beltfar": chk_belt_far, "beltnone": chk_belt_none,
+          "pickmarked": chk_pick_marked}
 
 
 async def main() -> int:
