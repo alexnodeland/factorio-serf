@@ -2942,6 +2942,27 @@ def test_profile_store():
           all(got), got)
 
 
+def test_add_words():
+    """/serf add <name> [model] [profile]: the app sorts the words after the name. A model word (any case) is always
+    the model; anything else is the profile, and a value that isn't a profile name never names one."""
+    from jev import profiles as pr
+    from jev.team import listed, shown, sort_words
+    got = [
+        sort_words(None) == ([], []) and sort_words([]) == ([], []) and sort_words("") == ([], []),
+        sort_words(["sonnet", "builder"]) == (["sonnet"], ["builder"]),
+        sort_words(["Builder", "OPUS"]) == (["opus"], ["Builder"]),
+        sort_words(["builder"], "sonnet") == (["sonnet"], ["builder"]),  # "/serf add sonnet builder"
+        sort_words(["opus", "haiku", "miner", "ops"]) == (["opus", "haiku"], ["miner", "ops"]),
+        sort_words("builder")[0] == [] and pr.from_word(sort_words("builder")[1][0]) is None,  # not a list
+        pr.from_word("Builder").name == "builder" and pr.from_word(" miner ").name == "miner",
+        all(pr.from_word(w) is None for w in ("none", "nosuch", "../x", "x" * 5000, 12345, None, ["builder"], "sonnet")),
+        shown("nosuch\n@all") == "nosuch??all" and shown("x" * 40) == "x" * 24 + "..." and shown(["a"]) == "??a??",
+        listed(["a", "b", "c", "d", "e"]) == "a, b, c and 2 more",
+    ]
+    check("add words: model words are the model in any case or order, the rest the profile; odd values name none",
+          all(got), got)
+
+
 def test_profile_chat():
     """The owner's profile lines are handled by code: no model call, never an order."""
     import asyncio as _a

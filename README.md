@@ -137,7 +137,14 @@ privately in chat, once an hour per player.
 shapes how a serf plans and what it favours; it never makes one turn down an order. Four are built in: `builder`,
 `miner`, `defender` (turrets, walls, ammo and the research behind them) and `ops` (looks at the whole base, finds what
 holds it back, and hands each fix to the serf that suits it). A serf named like a profile starts with
-it (`/serf add defender`), and each keeps the profile you gave it when you restart the app.
+it (`/serf add defender`), and each keeps the profile you gave it when you restart the app. You can also name the
+profile and the model as you add one: `/serf add bob builder`, `/serf add bob sonnet`, or `/serf add bob sonnet
+builder` (either order, any case). A model word (`opus`, `sonnet`, `haiku`, `fable`) is always the model; with none,
+the serf runs on the app's default (Opus unless `serf --model` says otherwise). A profile named this way beats one
+the serf's name would give it (`/serf add miner builder` gets builder), and it's kept just like
+`@bob profile builder`. A profile that doesn't exist still brings the serf in, without it, and chat lists the ones
+there are. A serf that's already here keeps its profile. This needs serf mod 0.4.5 or later; an older mod ignores the
+extra words.
 
 | | in chat |
 |---|---|

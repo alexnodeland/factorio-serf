@@ -172,7 +172,8 @@ def parse_settings(msg: str) -> tuple[str, str] | None:
 HELP = (
     "talk to me: @serf <what to do> (with several serfs, the one you talked with last, or a free one); @<name> for one "
     "of them, @all for all of us. stop drops everything; @<name> cancel #3 drops one order.",
-    "serfs: /serf add [name] brings in one more (named builder, miner, defender or ops, it takes that role); /serf "
+    "serfs: /serf add [name] [model] [profile] brings in one more (/serf add bob sonnet builder; named builder, "
+    "miner, defender or ops, it takes that role); /serf "
     "remove [name] sends one away (you get its items); /serf leave or join [name]; /serf tasks (Ctrl+Shift+J) shows "
     "what each is doing; /serf list; /serf learn [name] teaches the blueprint you hold.",
     "profiles: @serf profiles lists them; @<name> profile <profile> gives a serf a role (profile none clears it); "

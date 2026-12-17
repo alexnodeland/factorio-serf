@@ -84,6 +84,38 @@ def save_messaging(mode: str) -> None:
     p.write_text(json.dumps(d, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def sort_words(words: object, model: str | None = None) -> tuple[list[str], list[object]]:
+    """An add event's extra words ("/serf add bob sonnet builder", in either order) as (model words, profile words),
+    each in the order typed: a model word (any case) is always the model, anything else a profile. `model` is one the
+    name already asked for ("/serf add sonnet builder"), so it comes first. A `words` that isn't a list (an odd mod or
+    a hand-made event) is one profile word that names no profile, so the player hears so; missing or empty is none."""
+    models: list[str] = [model] if model else []
+    profs: list[object] = []
+    if words is None or isinstance(words, (list, tuple, str, dict)) and not words:
+        return models, profs
+    if not isinstance(words, (list, tuple)):
+        return models, [[words]]  # not the mod's shape: never a profile, even "builder" on its own
+    for w in words:
+        m = w.strip().lower() if isinstance(w, str) else None
+        if m in MODELS:
+            models.append(m)
+        else:
+            profs.append(w)
+    return models, profs
+
+
+def shown(word: object) -> str:
+    """A word from the game, safe to put in chat: letters, digits, - and _ only, cut short."""
+    s = word if isinstance(word, str) else json.dumps(word, default=str)
+    s = re.sub(r"[^\w-]", "?", s, flags=re.A)
+    return s if len(s) <= 24 else s[:24] + "..."
+
+
+def listed(words: list[object]) -> str:
+    out = [shown(w) for w in words[:3]]
+    return ", ".join(out) + (f" and {len(words) - 3} more" if len(words) > 3 else "")
+
+
 @dataclass
 class Seat:
     """What `route` needs to know about one serf."""
@@ -219,12 +251,27 @@ class Team:
             taken = set(self.actors)
         first = self.wanted if not self.actors else None
         name = serf_name(asked or first, self.hub.you or ev.get("player") or "", taken)
-        await self._add_safely(name, ev, model)
+        # the words after the name (mod 0.4.3+): a model word sets the model, any other word is the profile, given
+        # just as "@<serf> profile <name>" gives it (an older mod sends none, and the add is exactly as before)
+        models, words = sort_words(ev.get("words"), model)
+        model = models[0] if models else None
+        profile = profiles.from_word(words[0]) if words else None
+        if words and not profile:
+            have = profiles.names()
+            have_s = ", ".join(have[:20]) + (", ..." if len(have) > 20 else "") if have else "none yet"
+            await self._tell(f"[serf] No profile called {shown(words[0])}, so {name} comes in as it would without one. "
+                             f"Profiles: {have_s}. @{name} profile <name> gives it one.")
+        if models[1:]:
+            await self._tell(f"[serf] One model per serf: {name} runs on {model}, so {listed(models[1:])} was ignored.")
+        if words[1:]:
+            await self._tell(f"[serf] One profile per serf: {listed(words[1:])} was ignored.")
+        await self._add_safely(name, ev, model, profile)
 
-    async def _add_safely(self, name: str, ev: dict | None = None, model: str | None = None) -> Actor | None:
+    async def _add_safely(self, name: str, ev: dict | None = None, model: str | None = None,
+                          profile: profiles.Profile | None = None) -> Actor | None:
         """add, and when anything fails the view goes and the player is told (a timeout, a planner that won't start)."""
         try:
-            return await self.add(name, ev, model)
+            return await self.add(name, ev, model, profile)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -235,7 +282,9 @@ class Team:
             await self._tell(f"[serf] Couldn't bring in {name}: {e!r}")
             return None
 
-    async def add(self, name: str, ev: dict | None = None, model: str | None = None) -> Actor | None:
+    async def add(self, name: str, ev: dict | None = None, model: str | None = None,
+                  profile: profiles.Profile | None = None) -> Actor | None:
+        """Bring a serf in (`profile`: one the add named, which it gets as "@<serf> profile <name>" would give it)."""
         g = self.hub.view(name)
         try:
             if ev:
@@ -248,18 +297,18 @@ class Team:
             return None
         if g.away:  # sent away in an earlier session: it stays away until a player calls it back
             print(f"{name} is away (a player sent it off); waiting for /serf join {name}", flush=True)
-            self.away[name] = (g, asyncio.create_task(self._when_back(g, model)))
+            self.away[name] = (g, asyncio.create_task(self._when_back(g, model, profile)))
             return None
-        return await self._start(g, model)
+        return await self._start(g, model, profile)
 
-    async def _when_back(self, g: Game, model: str | None) -> None:
+    async def _when_back(self, g: Game, model: str | None, profile: profiles.Profile | None = None) -> None:
         while True:
             ev = await g.events.get()
             if ev.get("agent") == g.name and ev.get("type") == "joined":
                 g.away = False
                 self.away.pop(g.name, None)
                 try:
-                    await self._start(g, model)
+                    await self._start(g, model, profile)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001
@@ -268,12 +317,14 @@ class Team:
                     await self._tell(f"[serf] {g.name} couldn't start: {e!r}")
                 return
 
-    async def _start(self, g: Game, model: str | None) -> Actor:
+    async def _start(self, g: Game, model: str | None, profile: profiles.Profile | None = None) -> Actor:
         a = Actor(g, self.jev, self.state / g.name, g.name, think=self.think, thinker_effort=self.effort)
         a.share, a.team = self.share, self
         m = model or self.model
         if m:
             a.set_model(MODELS.get(m, m))
+        if profile:  # named at /serf add: remembered by name, so a restarted app keeps it
+            a.set_profile(profile)
         await a.start()
         self.actors[g.name] = a
         you = self.hub.you

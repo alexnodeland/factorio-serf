@@ -1167,7 +1167,7 @@ script.on_event("factorio-serf-teach", function(e) teach(game.get_player(e.playe
 script.on_event("factorio-serf-tasks", function(e) panel.toggle_tasks(game.get_player(e.player_index)) end)
 script.on_event(defines.events.on_gui_click, panel.on_click)
 
-commands.add_command("serf", "Bring in an AI helper: /serf add [name], /serf remove [name], /serf learn [name], /serf list, /serf help", function(cmd)
+commands.add_command("serf", "Bring in an AI helper: /serf add [name] [model] [profile], /serf remove [name], /serf learn [name], /serf list, /serf help", function(cmd)
   local p = cmd.player_index and game.get_player(cmd.player_index)
   if not p then return end
   local words = {}
@@ -1190,6 +1190,19 @@ commands.add_command("serf", "Bring in an AI helper: /serf add [name], /serf rem
       p.print("[serf] Names are letters, digits, - and _.")
       return
     end
+    -- The words after the name (a model, a profile, either order) go to the app as typed: it decides which is which.
+    local extra = { table.unpack(words, 3) }
+    if #extra > 2 then
+      p.print("[serf] /serf add [name] [model] [profile]: one model (like sonnet) and one profile (like builder) at most.")
+      return
+    end
+    for _, w in ipairs(extra) do
+      if not w:match("^[%w_%-]+$") then
+        local shown = #w > 40 and (w:sub(1, 40) .. "...") or w
+        p.print("[serf] A model or profile name is letters, digits, - and _, so not " .. shown .. ".")
+        return
+      end
+    end
     local client = link.client_for_player(p.index)
     if not client then
       p.print(SETUP)
@@ -1201,7 +1214,8 @@ commands.add_command("serf", "Bring in an AI helper: /serf add [name], /serf rem
       return
     end
     link.push("event", { type = "add", player = p.name, player_index = p.index, name = arg,
-      position = util.xy(p.position), surface = p.surface.name, tick = game.tick }, client)
+      position = util.xy(p.position), surface = p.surface.name, tick = game.tick, words = extra[1] and extra or nil },
+      client)
     p.print("[serf] Calling a serf...")
   elseif sub == "learn" then
     -- Teach your serf a design: hold a blueprint or a book (or click the Teach serf shortcut), or paste a string.
@@ -1244,7 +1258,8 @@ commands.add_command("serf", "Bring in an AI helper: /serf add [name], /serf rem
     table.sort(lines)
     p.print(#lines > 0 and ("[serf] In this world:\n" .. table.concat(lines, "\n")) or "[serf] No serfs in this world yet.")
   else
-    p.print("[serf] /serf add [name]: bring in a helper, or one more (runs on your computer with your Claude login).\n"
+    p.print("[serf] /serf add [name] [model] [profile]: bring in a helper, or one more (runs on your computer with your Claude login).\n"
+      .. "  Model and profile are optional, in either order: /serf add bob sonnet builder. With no model, the app's default (opus unless set).\n"
       .. "  Named builder, miner, defender or ops, it takes that role. A name stays: to rename one, remove it and add it again.\n"
       .. "  /serf leave [name]: it leaves the game, keeping its items.  /serf join [name]: it comes back next to you.\n"
       .. "  /serf learn [name]: teach it the blueprint or book you're holding (or click Teach serf in the toolbar).\n"
