@@ -16,14 +16,22 @@ Who acts on a chat line (`route`):
 - another player: every serf, which applies its own rules (orders only from its owner unless --share).
 The serfs that don't act on a line still hear it, as context.
 
-Serf to serf (`Team.message`, the planner's message tool; "@serf messaging own|off", saved in the config folder): a
-note is read at the other serf's next planner turn (no model call of its own); a question goes to its planner, which
-answers with a message; a work request becomes an order in its queue, after the player's own orders and Todo tasks,
-and the asker hears how it ended. Every message shows in game chat ("builder → miner (work): ..."). Delivery is in
-this app: the mod passes only players' lines to apps, so a chat line can't create an order, and other players' serfs
-can't be messaged (that would need a mod change). Limits keep it from eating tokens: a request can't send work or
-questions on, a serf sends at most RATE messages in a window, and requests open at once are capped per pair of serfs
-and per serf. The planner's serfs tool shows every serf of the player: profile, order, step, queue and who asked.
+Serf to serf (`Team.message`, the planner's message tool; "@serf messaging off|own|anyone", saved in the config
+folder): a note is read at the other serf's next planner turn (no model call of its own); a question goes to its
+planner, which answers with a message; a work request becomes an order in its queue, after the player's own orders and
+Todo tasks, and the asker hears how it ended. Every message shows in game chat ("builder: → miner (work): ...").
+Between this player's serfs delivery is in this app; chat lines never create orders.
+
+"anyone" lets in other players and their serfs too. Other players' lines that name a serf become requests (after the
+player's own; they change or stop only theirs). Other players' serfs message through the mod's message op (0.4.2):
+the mod vouches for the sender and its player, prints the line, and hands it to the app that drives the other serf,
+which applies its own setting here. From them it takes notes and work, not questions (answering one would let another
+player's text drive this planner), within limits per player behind them.
+
+Limits keep it from eating tokens: a request can't send work or questions on, a serf sends at most RATE messages in a
+window, requests open at once are capped per pair of serfs and per serf, and other players' serfs get FAR_RATE
+messages per player and FAR_OPEN open requests per player. The planner's serfs tool shows every serf of the player:
+profile, order, step, queue and who asked.
 """
 from __future__ import annotations
 
@@ -46,6 +54,9 @@ log = logging.getLogger(__name__)
 PING_FOR = 300  # seconds a serf's "ping where you want it" waits for the ping (the actor's own window)
 RATE = (6, 600)  # messages one serf may send within that many seconds
 OPEN_PER_PAIR, OPEN_TO_ONE = 2, 3  # fellow serfs' requests open at once: from one serf to another, and to one serf
+FAR_RATE, FAR_ALL = 4, 12  # messages taken from other players' serfs per RATE window: from one player's, from all
+FAR_OPEN = 2  # their requests open at once, per player behind them
+MODES = ("off", "own", "anyone")
 OPEN = ("new", "working", "thinking")
 
 
@@ -58,7 +69,7 @@ def load_messaging() -> str:
         v = json.loads(_settings_path().read_text(encoding="utf-8")).get("messaging")
     except (OSError, ValueError, AttributeError):
         v = None
-    return v if v in ("off", "own") else "own"
+    return v if v in MODES else "own"
 
 
 def save_messaging(mode: str) -> None:
@@ -129,6 +140,9 @@ class Team:
         self._expect = 0  # serfs being taken over at start (so the first one's greeting already counts the others)
         self.messaging = load_messaging()  # serf to serf: "own" (this player's serfs) or "off"
         self._sent: dict[str, list[float]] = {}  # when each serf sent its recent messages
+        self._far_sent: dict[tuple, list] = {}  # (serf, other player's serf): recent (time, text), not to repeat one
+        self._far_in: dict[str, list[float]] = {}  # when other players' serfs messaged, by the player behind them
+        self._refused: dict[str, float] = {}  # when a player's serfs were last told no (once an hour each)
         hub.route = self._route
 
     # ------------------------------------------------------------------ chat
@@ -162,7 +176,8 @@ class Team:
         self._expect = 0
         if not self.actors:
             self._waiting()
-        self._tasks += [asyncio.create_task(self._adds()), asyncio.create_task(self._removals())]
+        self._tasks += [asyncio.create_task(self._adds()), asyncio.create_task(self._removals()),
+                        asyncio.create_task(self._inbound())]
         await stop.wait()
         print("stopping...", flush=True)
         await self.stop()
@@ -322,6 +337,19 @@ class Team:
     def open_requests(self, r: Actor, sender: Actor | None = None) -> list:
         return [o for o in r.orders if o.asked_by and o.status in OPEN and (not sender or o.asked_by == sender.name)]
 
+    def _may_send(self, sender: Actor, kind: str) -> str:
+        """Why the sender can't send now ("" if it can): its rate, or it's on a request (requests don't pass on)."""
+        now = time.time()
+        sent = [t for t in self._sent.get(sender.name, []) if now - t < RATE[1]]
+        self._sent[sender.name] = sent
+        if len(sent) >= RATE[0]:
+            return f"refused: you've sent {len(sent)} messages in {RATE[1] // 60} minutes; get on with your own work"
+        cur = sender.current if sender.current and sender.current.status in ("working", "thinking") else None
+        if kind != "note" and cur and cur.asked_by:
+            return (f"refused: you're on {cur.asked_by}'s request, and a request can't send work or questions on. Do "
+                    "what you can, and say in a line what's missing.")
+        return ""
+
     async def message(self, sender: Actor, to: str, kind: str, text: str) -> str:
         """One serf messages another (the planner's message tool). The answer is what the sending planner reads."""
         text = " ".join(str(text).split())[:300]
@@ -332,19 +360,18 @@ class Team:
             return "refused: say what"
         r = self.resolve(to, sender)
         if not r:
+            far = await self._far_serf(to)
+            if far:
+                return await self._send_far(sender, far, kind, text)
             others = [n for n in self.actors if n != sender.name]
-            return (f"no serf of your player's is called or works as {to!r} (theirs here: "
-                    f"{', '.join(others) or 'only you'}). Other players' serfs can't be messaged.")
+            return (f"no serf here is called or works as {to!r} (your player's: {', '.join(others) or 'only you'}; "
+                    "the serfs tool lists other players' too)")
         if r.g.away:
             return f"{r.name} is away (a player sent it off)"
         now = time.time()
-        sent = [t for t in self._sent.get(sender.name, []) if now - t < RATE[1]]
-        if len(sent) >= RATE[0]:
-            return f"refused: you've sent {len(sent)} messages in {RATE[1] // 60} minutes; get on with your own work"
-        cur = sender.current if sender.current and sender.current.status in ("working", "thinking") else None
-        if kind != "note" and cur and cur.asked_by:
-            return (f"refused: you're on {cur.asked_by}'s request, and a request can't send work or questions on. Do "
-                    "what you can, and say in a line what's missing.")
+        why = self._may_send(sender, kind)
+        if why:
+            return why
         if kind == "work":
             mine = self.open_requests(r, sender)
             same = next((o for o in mine if o.text == text), None)
@@ -354,7 +381,7 @@ class Team:
                 return f"refused: {r.name} already has {len(mine)} of your requests open; wait for one to end"
             if len(self.open_requests(r)) >= OPEN_TO_ONE:
                 return f"refused: {r.name} has {OPEN_TO_ONE} requests from serfs open already; do it yourself or wait"
-        self._sent[sender.name] = sent + [now]
+        self._sent[sender.name].append(now)
         line = f"→ {r.name} ({kind}): {text}"
         await sender.g.say(line)  # (Game.say, not Actor.say: a message doesn't count as talking to the player)
         sender._heard(sender.name, line)
@@ -381,8 +408,19 @@ class Team:
                 "How it ended comes in at your next turn for an order (nothing wakes you for it).")
 
     async def request_ended(self, r: Actor, o) -> None:
-        """A fellow serf's request ended (done, failed or dropped): the serf that asked hears, in chat and its inbox."""
+        """A request ended (done, failed or dropped): the one who asked hears. A fellow serf in chat and its inbox,
+        another player's serf by a message through the mod, another player in chat."""
         why = f": {o.fail_reason[:160]}" if o.status != "done" and getattr(o, "fail_reason", "") else ""
+        if o.via in ("remote", "player"):
+            r.log({"kind": "request_ended", "order": o.id, "asker": o.asked_by, "via": o.via, "status": o.status})
+            if o.via == "remote":
+                await self._note(r, o.asked_by, f"your request #{o.id} \"{short_text(o.text)}\" is {o.status}{why}")
+            else:
+                try:
+                    await r.g.say(f"@{o.asked_by} your order #{o.id} is {o.status}{why}: {short_text(o.text)}"[:300])
+                except Exception:  # noqa: BLE001
+                    pass
+            return
         asker = self.actors.get(o.asked_by or "")
         if asker:
             asker.inbox.append((time.time(), r.name,
@@ -392,6 +430,115 @@ class Team:
             await r.g.say(f"→ {o.asked_by}: {o.status}{why or ''}, #{o.id} {short_text(o.text)}"[:300])
         except Exception:  # noqa: BLE001
             pass
+
+    # ------------------------------------------------------------------ other players' serfs (mod 0.4.2)
+    async def _far_serf(self, to: str) -> dict | None:
+        """Another player's serf by name (the mod's list), or None."""
+        name = to.strip().lstrip("@").lower()
+        try:
+            agents = (await self.hub.call("list")).get("agents") or []
+        except Exception:  # noqa: BLE001
+            return None
+        return next((a for a in agents if isinstance(a, dict) and str(a.get("name") or "").lower() == name
+                     and a.get("name") not in self.actors), None)
+
+    async def _send_far(self, sender: Actor, far: dict, kind: str, text: str) -> str:
+        name, owner = str(far["name"]), str(far.get("owner") or "another player")
+        if self.messaging != "anyone":
+            return (f"refused: {name} is {owner}'s serf, and your player lets their serfs message only each other "
+                    "(@serf messaging anyone lets you message other players' serfs, and them yours)")
+        if "message" not in getattr(sender, "mod_features", ()):
+            return "this game's serf mod can't carry messages to other players' serfs (that needs serf mod 0.4.2)"
+        if kind == "question":
+            return f"refused: other players' serfs don't answer questions; send a note, or ask {owner} in chat"
+        why = self._may_send(sender, kind)
+        if why:
+            return why
+        now = time.time()
+        recent = [(t, x) for t, x in self._far_sent.get((sender.name, name), []) if now - t < RATE[1]]
+        if kind == "work" and any(x == text for _, x in recent):
+            return f"already asked {name} that"
+        try:
+            await sender.g.call("message", agent=sender.name, to=name, kind=kind, text=text)  # (the mod says it)
+        except Exception as e:  # noqa: BLE001
+            return f"couldn't message {name}: {e}"
+        self._sent[sender.name].append(now)
+        self._far_sent[(sender.name, name)] = recent + [(now, text)]
+        sender._heard(sender.name, f"→ {name} ({kind}): {text}")
+        sender.log({"kind": "message_out", "to": name, "owner": owner, "what": kind, "text": text})
+        return (f"sent to {name}, {owner}'s serf. Its app takes it only if {owner} lets anyone message their serfs"
+                + ("; if it takes the job, its answer and how it ended come in at your next turn for an order."
+                   if kind == "work" else "."))
+
+    async def _note(self, r: Actor, to: str | None, text: str) -> None:
+        """A note from one of these serfs to another player's serf (a reply), through the mod."""
+        if not to:
+            return
+        try:
+            await r.g.call("message", agent=r.name, to=to, kind="note", text=text[:300])
+        except Exception as e:  # noqa: BLE001  (its app stopped, or the serf is gone: nothing to tell)
+            r.log({"kind": "error", "where": "message_note", "to": to, "error": repr(e)})
+
+    async def _refuse(self, r: Actor, frm: str, owner: str, why: str) -> None:
+        now = time.time()
+        if now - self._refused.get(owner, 0) > 3600:  # (once an hour per player: no back and forth)
+            self._refused[owner] = now
+            await self._note(r, frm, why)
+
+    async def _inbound(self) -> None:
+        while True:
+            ev = await self.hub.messages.get()
+            try:
+                await self.receive(ev)
+            except Exception:  # noqa: BLE001
+                log.exception("a message from another player's serf failed")
+
+    async def receive(self, ev: dict) -> None:
+        """A message from another player's serf, through the mod (which vouches for from and owner)."""
+        r = self.actors.get(str(ev.get("agent") or ""))
+        frm, owner = str(ev.get("from") or ""), str(ev.get("owner") or "another player")
+        kind = ev.get("kind") if ev.get("kind") in ("note", "question", "work") else "note"
+        text = " ".join(str(ev.get("text") or "").split())[:300]
+        if not r or not frm or not text or frm in self.actors:
+            return
+        r.log({"kind": "message_in", "from": frm, "owner": owner, "what": kind, "text": text, "far": True})
+        r._heard(frm, f"→ {r.name} ({kind}): {text}")
+        you = getattr(self.hub, "you", None) or "my player"
+        if self.messaging != "anyone":
+            await self._refuse(r, frm, owner, f"{you} lets their serfs take messages only from each other")
+            return
+        if r.g.away:
+            await self._refuse(r, frm, owner, f"{r.name} is away")
+            return
+        now = time.time()
+        mine = [t for t in self._far_in.get(owner, []) if now - t < RATE[1]]
+        every = [t for ts in self._far_in.values() for t in ts if now - t < RATE[1]]
+        if len(mine) >= FAR_RATE or len(every) >= FAR_ALL:
+            await self._refuse(r, frm, owner, f"too many messages: {you}'s serfs take {FAR_RATE} every "
+                                              f"{RATE[1] // 60} minutes from each player's serfs")
+            return
+        self._far_in[owner] = mine + [now]
+        if kind != "work":  # a note; a question too, taken as one (answering would let their text drive the planner)
+            r.inbox.append((now, f"{frm} ({owner}'s serf)", text))
+            return
+        theirs = [o for a in self.actors.values() for o in self.open_requests(a)
+                  if o.via == "remote" and o.asked_owner == owner]
+        same = next((o for o in theirs if o.text == text), None)
+        if same:
+            await self._note(r, frm, f"already queued as #{same.id}")
+            return
+        if len(theirs) >= FAR_OPEN:
+            await self._note(r, frm, f"{you}'s serfs already have {len(theirs)} of {owner}'s serfs' jobs; wait for "
+                                     "one to end")
+            return
+        if len(self.open_requests(r)) >= OPEN_TO_ONE:
+            await self._note(r, frm, f"I have {OPEN_TO_ONE} requests open already; try later")
+            return
+        was_busy = busy(r)
+        o = await r.add_order(text, frm, asked_by=frm, via="remote", asked_owner=owner)
+        ahead = r.queue_position(o, [x for x in r.orders if x.status == "new"]) - 1 + (1 if was_busy else 0)
+        o.acked = "queued" if ahead else "now"
+        await self._note(r, frm, f"queued as #{o.id}, {ahead} ahead of it" if ahead else f"on it (#{o.id})")
 
     async def registry(self, viewer: Actor) -> dict:
         """Every serf of this player (the serfs tool): profile, what it's doing, its queue; and other players' serfs
@@ -419,7 +566,13 @@ class Team:
             mine.append(e)
         others = [{"name": n, "owner": x.get("owner"), "at": x.get("position"), "job": x.get("job"),
                    "queued": x.get("queued")} for n, x in where.items() if n not in self.actors]
-        return {"messaging": self.messaging, "your_players_serfs": mine, "other_players_serfs": others[:8]}
+        far = ("you can send them notes and work (their player's app decides whether to take them)"
+               if self.messaging == "anyone" and "message" in getattr(viewer, "mod_features", ())
+               else "you can't message them (" + ("this game's serf mod is older than 0.4.2)"
+                                                  if self.messaging == "anyone" else
+                                                  "your player lets your serfs message only each other)"))
+        return {"messaging": self.messaging, "your_players_serfs": mine, "other_players_serfs": others[:8],
+                "other_players_serfs_messages": far}
 
     async def stop(self) -> None:
         self._tasks += [t for _, t in self.away.values()]

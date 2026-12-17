@@ -204,7 +204,8 @@ TEAM_TOOLS = [
                 "when it ends. Ask for work when a job suits another serf better (its profile) or it's free and you "
                 "aren't. Be specific: what, how many, where (a map ping). Never 'bring it to me': items can't be "
                 "handed to a serf, so name a chest. to: a serf's name, or a profile (builder, miner...) for the serf "
-                "that has it.",
+                "that has it. Another player's serf too, when your player lets anyone message their serfs (the serfs "
+                "tool says): notes and work only, and its player's app decides whether to take them.",
      {"type": "object", "properties": {"to": {"type": "string"},
                                        "kind": {"type": "string", "enum": ["note", "question", "work"]},
                                        "text": {"type": "string"}}, "required": ["to", "kind", "text"]}),
