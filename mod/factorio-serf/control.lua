@@ -140,7 +140,7 @@ end
 
 API.ping = function()
   return { pong = game.tick, version = script.active_mods["factorio-serf"], seed = game.surfaces.nauvis.map_gen_settings.seed,
-    features = { "message", "small_packets", "belt_search" } }
+    features = { "message", "small_packets", "belt_search", "turrets" } }
 end
 
 -- A line from the serf app to one player (e.g. "that name is taken"). Over UDP: only to the app's own player.
@@ -982,6 +982,34 @@ API.belt_search = function(req)
     end
   end
   return { items = out, center = util.xy(center), radius = radius }
+end
+
+-- Every one of the players' gun turrets (ammo turrets) on the serf's planet, with the magazines in each, and the
+-- ghosts of destroyed ones (ghost = true, no ammo), in one call: the gunner's turret watch asks this once a minute
+-- instead of walking the base. Only the agent's force (else the player force), never the enemy's. req.limit caps
+-- the list (default and most TURRETS_MAX; anything else gets the default); truncated says some were left out.
+-- Read-only.
+local TURRETS_MAX = 2000
+API.turrets = function(req)
+  local s = surface_for(req)
+  local a = type(req.agent) == "string" and storage.agents[req.agent] or nil
+  local force = (a and agents.alive(a)) and a.char.force or game.forces.player
+  local limit = tonumber(req.limit)
+  if not limit or limit ~= limit or limit < 1 or limit > TURRETS_MAX then limit = TURRETS_MAX end
+  limit = math.floor(limit)
+  local out, truncated = {}, false
+  for _, t in pairs(s.find_entities_filtered { type = "ammo-turret", force = force }) do
+    if #out >= limit then truncated = true break end
+    local ammo = {}
+    local okI, inv = pcall(t.get_inventory, defines.inventory.turret_ammo)
+    if okI and inv then ammo = util.contents(inv) end
+    out[#out + 1] = { p = util.xy(t.position), name = t.name, ammo = ammo, ghost = false }
+  end
+  for _, g in pairs(s.find_entities_filtered { ghost_type = "ammo-turret", force = force }) do
+    if #out >= limit then truncated = true break end
+    out[#out + 1] = { p = util.xy(g.position), name = g.ghost_name, ammo = {}, ghost = true }
+  end
+  return { turrets = out, surface = s.name, truncated = truncated }
 end
 
 API.progress = function(req)
