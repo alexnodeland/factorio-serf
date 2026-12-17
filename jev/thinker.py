@@ -193,6 +193,23 @@ TOOLS = [
       "required": ["goal", "steps", "more"]}),
 ]
 
+# Only when one app runs several of a player's serfs (jev/team.py): see them, and message them.
+TEAM_TOOLS = [
+    ("serfs", "Your player's serfs (you among them): each one's profile, what it's doing (order and step) and its "
+              "queue, with who asked for each; and other players' serfs (where, what job). Look before asking another "
+              "serf for anything.", {"type": "object", "properties": {}}),
+    ("message", "Message another of your player's serfs; the line shows in game chat. kind note: tell it something "
+                "(no reply). kind question: ask it something; its answer comes back as a message. kind work: ask it "
+                "to do a job: it becomes an order in its queue, after its player's own orders, and you get a message "
+                "when it ends. Ask for work when a job suits another serf better (its profile) or it's free and you "
+                "aren't. Be specific: what, how many, where (a map ping). Never 'bring it to me': items can't be "
+                "handed to a serf, so name a chest. to: a serf's name, or a profile (builder, miner...) for the serf "
+                "that has it.",
+     {"type": "object", "properties": {"to": {"type": "string"},
+                                       "kind": {"type": "string", "enum": ["note", "question", "work"]},
+                                       "text": {"type": "string"}}, "required": ["to", "kind", "text"]}),
+]
+
 
 @dataclass
 class ThinkStats:
@@ -268,7 +285,8 @@ class Thinker:
         from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server, tool
 
         sdk_tools = []
-        for tname, desc, schema in TOOLS:
+        specs = self._tool_specs()
+        for tname, desc, schema in specs:
             def make(n):
                 async def handler(args):
                     t0 = time.time()
@@ -309,7 +327,7 @@ class Thinker:
         server = create_sdk_mcp_server("game", tools=sdk_tools)
         self.workdir.mkdir(parents=True, exist_ok=True)
         kw = dict(system_prompt=self._system_prompt(), mcp_servers={"game": server}, tools=[],
-                  allowed_tools=[f"mcp__game__{t[0]}" for t in TOOLS], setting_sources=[], model=self.model,
+                  allowed_tools=[f"mcp__game__{t[0]}" for t in specs], setting_sources=[], model=self.model,
                   cwd=str(self.workdir), max_turns=30,
                   stderr=lambda line: log.debug("[thinker cli] %s", line))
         if self.effort:
@@ -317,6 +335,11 @@ class Thinker:
         self._options = ClaudeAgentOptions(**kw)
         await self._connect()
         self._task = asyncio.create_task(self._loop())
+
+    def _tool_specs(self) -> list:
+        """The planner's tools: the usual ones, and the fellow serfs' ones when the actor gave handlers for them (one
+        app runs several of a player's serfs: jev/team.py)."""
+        return TOOLS + [t for t in TEAM_TOOLS if t[0] in self.tools]
 
     def _system_prompt(self) -> str:
         """The planner's instructions: the fixed text, the built-in blocks, what the library holds, and the serf's

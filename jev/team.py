@@ -15,23 +15,62 @@ Who acts on a chat line (`route`):
 - one of the player's own serfs talking: context for the others, never an order or a reply;
 - another player: every serf, which applies its own rules (orders only from its owner unless --share).
 The serfs that don't act on a line still hear it, as context.
+
+Serf to serf (`Team.message`, the planner's message tool; "@serf messaging own|off", saved in the config folder): a
+note is read at the other serf's next planner turn (no model call of its own); a question goes to its planner, which
+answers with a message; a work request becomes an order in its queue, after the player's own orders and Todo tasks,
+and the asker hears how it ended. Every message shows in game chat ("builder → miner (work): ..."). Delivery is in
+this app: the mod passes only players' lines to apps, so a chat line can't create an order, and other players' serfs
+can't be messaged (that would need a mod change). Limits keep it from eating tokens: a request can't send work or
+questions on, a serf sends at most RATE messages in a window, and requests open at once are capped per pair of serfs
+and per serf. The planner's serfs tool shows every serf of the player: profile, order, step, queue and who asked.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .actor import MODELS, PING, Actor, names_serf, parse_settings
+from . import profiles
+from .actor import MODELS, PING, Actor, names_serf, parse_settings, short_text
+from .thinker import Request
 from .game import Game, Hub, serf_name
 from .rcon import GameError
 
 log = logging.getLogger(__name__)
 
 PING_FOR = 300  # seconds a serf's "ping where you want it" waits for the ping (the actor's own window)
+RATE = (6, 600)  # messages one serf may send within that many seconds
+OPEN_PER_PAIR, OPEN_TO_ONE = 2, 3  # fellow serfs' requests open at once: from one serf to another, and to one serf
+OPEN = ("new", "working", "thinking")
+
+
+def _settings_path():
+    return profiles.config_dir() / "settings.json"
+
+
+def load_messaging() -> str:
+    try:
+        v = json.loads(_settings_path().read_text(encoding="utf-8")).get("messaging")
+    except (OSError, ValueError, AttributeError):
+        v = None
+    return v if v in ("off", "own") else "own"
+
+
+def save_messaging(mode: str) -> None:
+    p = _settings_path()
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d = d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        d = {}
+    d["messaging"] = mode
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(d, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 
 @dataclass
@@ -88,6 +127,8 @@ class Team:
         self.away: dict[str, tuple[Game, asyncio.Task]] = {}  # serfs sent off, waiting for /serf join
         self._tasks: list[asyncio.Task] = []
         self._expect = 0  # serfs being taken over at start (so the first one's greeting already counts the others)
+        self.messaging = load_messaging()  # serf to serf: "own" (this player's serfs) or "off"
+        self._sent: dict[str, list[float]] = {}  # when each serf sent its recent messages
         hub.route = self._route
 
     # ------------------------------------------------------------------ chat
@@ -248,6 +289,9 @@ class Team:
                 if a:
                     self.hub.drop(a.g)
                     await a.stop()
+                    for o in [o for o in a.orders if o.asked_by and o.status in OPEN]:
+                        o.status, o.fail_reason = "cancelled", f"{name} was removed"
+                        await self.request_ended(a, o)
                 if a or waiting:
                     print(f"{name} was removed by {ev.get('by') or 'a player'}.", flush=True)
                     if not self.actors and not self.away:
@@ -256,6 +300,126 @@ class Team:
                 raise
             except Exception:  # noqa: BLE001
                 log.exception("stopping %s failed", name)
+
+    # ------------------------------------------------------------------ serf to serf
+    def set_messaging(self, mode: str) -> None:
+        self.messaging = mode
+        try:
+            save_messaging(mode)
+        except OSError:
+            log.exception("saving the messaging setting failed")
+
+    def resolve(self, to: str, sender: Actor) -> Actor | None:
+        """A fellow serf by name, else one with that profile (a free one first)."""
+        to = to.strip().lstrip("@").lower()
+        for n, a in self.actors.items():
+            if n.lower() == to and a is not sender:
+                return a
+        cast = [a for a in self.actors.values() if a is not sender and a.profile and a.profile.name == to
+                and not a.g.away]
+        return next((a for a in cast if not busy(a)), cast[0] if cast else None)
+
+    def open_requests(self, r: Actor, sender: Actor | None = None) -> list:
+        return [o for o in r.orders if o.asked_by and o.status in OPEN and (not sender or o.asked_by == sender.name)]
+
+    async def message(self, sender: Actor, to: str, kind: str, text: str) -> str:
+        """One serf messages another (the planner's message tool). The answer is what the sending planner reads."""
+        text = " ".join(str(text).split())[:300]
+        kind = kind if kind in ("note", "question", "work") else "note"
+        if self.messaging == "off":
+            return "refused: your player has turned messaging between serfs off (@serf messaging own turns it on)"
+        if not text:
+            return "refused: say what"
+        r = self.resolve(to, sender)
+        if not r:
+            others = [n for n in self.actors if n != sender.name]
+            return (f"no serf of your player's is called or works as {to!r} (theirs here: "
+                    f"{', '.join(others) or 'only you'}). Other players' serfs can't be messaged.")
+        if r.g.away:
+            return f"{r.name} is away (a player sent it off)"
+        now = time.time()
+        sent = [t for t in self._sent.get(sender.name, []) if now - t < RATE[1]]
+        if len(sent) >= RATE[0]:
+            return f"refused: you've sent {len(sent)} messages in {RATE[1] // 60} minutes; get on with your own work"
+        cur = sender.current if sender.current and sender.current.status in ("working", "thinking") else None
+        if kind != "note" and cur and cur.asked_by:
+            return (f"refused: you're on {cur.asked_by}'s request, and a request can't send work or questions on. Do "
+                    "what you can, and say in a line what's missing.")
+        if kind == "work":
+            mine = self.open_requests(r, sender)
+            same = next((o for o in mine if o.text == text), None)
+            if same:
+                return f"already asked: that's #{same.id} in {r.name}'s queue"
+            if len(mine) >= OPEN_PER_PAIR:
+                return f"refused: {r.name} already has {len(mine)} of your requests open; wait for one to end"
+            if len(self.open_requests(r)) >= OPEN_TO_ONE:
+                return f"refused: {r.name} has {OPEN_TO_ONE} requests from serfs open already; do it yourself or wait"
+        self._sent[sender.name] = sent + [now]
+        line = f"→ {r.name} ({kind}): {text}"
+        await sender.g.say(line)  # (Game.say, not Actor.say: a message doesn't count as talking to the player)
+        sender._heard(sender.name, line)
+        r._heard(sender.name, line)
+        sender.log({"kind": "message_out", "to": r.name, "what": kind, "text": text})
+        r.log({"kind": "message_in", "from": sender.name, "what": kind, "text": text})
+        if kind == "note":
+            r.inbox.append((now, sender.name, text))
+            return f"told {r.name}"
+        if kind == "question":
+            if not r.thinker:
+                return f"{r.name} has no planner to answer"
+            r.thinker.ask(Request("question", f"{sender.name}, your fellow serf (same player), asks: \"{text}\"\n"
+                                  f"{r._orders_words()}\nAnswer briefly with the message tool (to {sender.name}, kind "
+                                  "note). Look first only if you need to. Don't submit a plan.", None))
+            return f"asked {r.name}; the answer comes back as a message"
+        was_busy = busy(r)
+        o = await r.add_order(text, sender.name, asked_by=sender.name)
+        ahead = r.queue_position(o, [x for x in r.orders if x.status == "new"]) - 1 + (1 if was_busy else 0)
+        o.acked = "queued" if ahead else "now"  # (one line when it starts at once, not "on it" and "starting on")
+        await r.g.say(f"→ {sender.name}: "
+                      + (f"queued as #{o.id}, {ahead} ahead of it" if ahead else f"on it (#{o.id})"))
+        return (f"asked {r.name}: it's #{o.id} in its queue, after its player's own orders ({ahead} ahead of it). "
+                "How it ended comes in at your next turn for an order (nothing wakes you for it).")
+
+    async def request_ended(self, r: Actor, o) -> None:
+        """A fellow serf's request ended (done, failed or dropped): the serf that asked hears, in chat and its inbox."""
+        why = f": {o.fail_reason[:160]}" if o.status != "done" and getattr(o, "fail_reason", "") else ""
+        asker = self.actors.get(o.asked_by or "")
+        if asker:
+            asker.inbox.append((time.time(), r.name,
+                                f"your request #{o.id} \"{short_text(o.text)}\" is {o.status}{why}"))
+        r.log({"kind": "request_ended", "order": o.id, "asker": o.asked_by, "status": o.status})
+        try:
+            await r.g.say(f"→ {o.asked_by}: {o.status}{why or ''}, #{o.id} {short_text(o.text)}"[:300])
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def registry(self, viewer: Actor) -> dict:
+        """Every serf of this player (the serfs tool): profile, what it's doing, its queue; and other players' serfs
+        as the mod gives them (where, what job)."""
+        try:
+            agents = (await self.hub.call("list")).get("agents") or []
+        except Exception:  # noqa: BLE001
+            agents = []
+        where = {a.get("name"): a for a in agents if isinstance(a, dict)}
+        mine = []
+        for n, a in self.actors.items():
+            e: dict = {"name": n, "you": a is viewer, "profile": f"{a.profile.name}: {a.profile.summary}" if a.profile
+                       else None, "away": bool(a.g.away), "at": (where.get(n) or {}).get("position")}
+            cur = a.current if a.current and a.current.status in ("working", "thinking") else None
+            if cur:
+                e["now"] = {"id": cur.id, "order": cur.text[:160], "by": cur.speaker}
+                v = getattr(a, "view", None) or {}
+                if v.get("order") == cur.id and v.get("steps"):
+                    i = next((k for k, st in enumerate(v["states"]) if st in ("run", "fail")), None)
+                    if i is not None:
+                        e["now"]["step"] = f"{i + 1} of {len(v['steps'])}: {v['steps'][i][:100]}"
+            q = sorted([x for x in a.orders if x.status == "new"], key=a._queue_key)
+            if q:
+                e["queue"] = [{"id": x.id, "order": x.text[:100], "by": x.speaker} for x in q[:6]]
+            mine.append(e)
+        others = [{"name": n, "owner": x.get("owner"), "at": x.get("position"), "job": x.get("job"),
+                   "queued": x.get("queued")} for n, x in where.items() if n not in self.actors]
+        return {"messaging": self.messaging, "your_players_serfs": mine, "other_players_serfs": others[:8]}
 
     async def stop(self) -> None:
         self._tasks += [t for _, t in self.away.values()]

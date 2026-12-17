@@ -1806,6 +1806,7 @@ def _fake_actor(owner="otterplex", name="otterplex-serf", share=False):
     class Fake:
         _settings_command = Actor._settings_command
         _profile_command = Actor._profile_command
+        _team_command = Actor._team_command
         settings_words = Actor.settings_words
         set_model = Actor.set_model
         _on_chat = Actor._on_chat
@@ -2297,6 +2298,187 @@ def test_team_takeover_greeting():
     said = _a.run(run())
     check("team takeover: with two serfs taken over, both greet as one of several",
           set(said) == {"dig", "build"} and all("@all for all of us" in t for t in said.values()), said)
+
+
+def _messaging_team():
+    """Two serfs of alex's in one team, with stand-ins for the game; the chat reader is stubbed (no model)."""
+    import tempfile
+    from types import SimpleNamespace
+    from jev.actor import Actor
+    from jev.chat_reader import ChatDecision
+    from jev.team import Team
+
+    class G:
+        away, empty, you, surface = False, False, "alex", None
+
+        def __init__(self, name):
+            self.name, self.said = name, []
+
+        async def call(self, op, timeout=30, **kw):
+            return {}
+
+        async def cancel(self, reason="", job=None):
+            pass
+
+        async def say(self, text):
+            self.said.append(text)
+
+    async def hub_call(op, **kw):
+        return {"agents": [{"name": "miner", "position": [1, 2]}, {"name": "builder", "position": [3, 4]},
+                           {"name": "serf", "owner": "spam", "position": [9, 9], "job": {"op": "mine"}}]}
+    team = Team(SimpleNamespace(route=None, you="alex", call=hub_call), None, Path(tempfile.mkdtemp()))
+    reads = []
+
+    async def read_chat(speaker, msg, explicit, assigned=False):
+        reads.append(msg)
+        return ChatDecision(True, "new_job", None, "plan", False, "", "test")
+    for n in ("miner", "builder"):
+        a = Actor(G(n), None, Path(tempfile.mkdtemp()), n, think=False)
+        a.team, a._read_chat = team, read_chat
+        team.actors[n] = a
+    return team, team.actors["miner"], team.actors["builder"], reads
+
+
+def test_messaging_work_requests():
+    import asyncio as _a
+    from jev.actor import Order
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+        ask = "Bring 50 iron plates to the chest at [gps=10,5]"
+        r = await team.message(builder, "miner", "work", ask)
+        o = miner.orders[-1]
+        r1 = (o.asked_by == "builder" and o.speaker == "builder" and o.text == ask and o.acked == "now"
+              and "#1" in r and builder.g.said == [f"→ miner (work): {ask}"]
+              and miner.g.said == ["→ builder: on it (#1)"])
+        miner.orders.append(Order(2, "mine 20 stone", "alex", "plan", []))  # the player's order, given after it
+        r2 = miner._next_order().id == 2  # ... runs first
+        r3 = (await team.message(builder, "miner", "work", ask)).startswith("already asked")
+        await team.message(builder, "miner", "work", "Put 10 coal in the furnace at [gps=12,5]")
+        r4 = (await team.message(builder, "miner", "work", "Mine 10 copper")).startswith("refused: miner already has 2")
+        o.status = "working"
+        miner.current = o  # miner on builder's request: it can't pass work or questions on
+        r5 = (await team.message(miner, "builder", "work", "Bring me iron")).startswith("refused: you're on builder's")
+        o.status = "done"
+        await team.request_ended(miner, o)
+        r6 = (builder.inbox and "your request #1" in builder.inbox[-1][2] and "is done" in builder.inbox[-1][2]
+              and miner.g.said[-1].startswith("→ builder: done, #1"))
+        words = builder._inbox_words()
+        r7 = "your request #1" in words and builder._inbox_words() == ""  # read once
+        return [r1, r2, r3, r4, r5, r6, r7, reads == [ask, "Put 10 coal in the furnace at [gps=12,5]"]]
+    got = _a.run(run())
+    check("messaging: a work request becomes an order (asked_by, after the player's own), shows in chat, isn't asked "
+          "twice, caps per pair, can't be passed on, and the asker hears how it ended", all(got), got)
+
+
+def test_messaging_notes_questions_limits():
+    import asyncio as _a
+    from types import SimpleNamespace
+    from jev import profiles as pr
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+        r1 = (await team.message(miner, "builder", "note", "iron is low") == "told builder"
+              and builder.inbox[-1][1:] == ("miner", "iron is low") and not reads)  # no model call
+        asked = []
+        builder.thinker = SimpleNamespace(ask=asked.append)
+        await team.message(miner, "builder", "question", "how much coal is left?")
+        r2 = asked and asked[0].kind == "question" and "miner, your fellow serf" in asked[0].text
+        builder.profile = pr.load("defender")
+        r3 = team.resolve("defender", miner) is builder and team.resolve("defender", builder) is None
+        r4 = (await team.message(miner, "nobody", "note", "hi")).startswith("no serf of your player's")
+        for i in range(4):  # (six sent with the note and the question before)
+            await team.message(miner, "builder", "note", f"note {i}")
+        r5 = (await team.message(miner, "builder", "note", "one too many")).startswith("refused: you've sent 6")
+        team.set_messaging("off")
+        r6 = ((await team.message(builder, "miner", "note", "hi")).startswith("refused: your player has turned")
+              and '"messaging": "off"' in (pr.config_dir() / "settings.json").read_text())
+        team.set_messaging("own")
+        reg = await team.registry(miner)
+        mine = {e["name"]: e for e in reg["your_players_serfs"]}
+        r7 = (mine["miner"]["you"] and mine["builder"]["profile"].startswith("defender:")
+              and mine["miner"]["at"] == [1, 2] and [x["name"] for x in reg["other_players_serfs"]] == ["serf"])
+        return [r1, r2, r3, r4, r5, r6, r7]
+    got = _a.run(run())
+    check("messaging: a note is read at the next turn (no model call), a question goes to the planner, a profile "
+          "finds its serf, the rate cap holds, 'off' refuses and is saved, the registry shows every serf",
+          all(got), got)
+
+
+def test_messaging_chat_commands():
+    """The owner's "@serf messaging off" and "@miner cancel #N", by code; a dropped request is told to the asker."""
+    import asyncio as _a
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+        await miner._on_chat({"player": "alex", "message": "@serf messaging off"})
+        r1 = team.messaging == "off" and miner.g.said[-1].startswith("ok, your serfs won't")
+        await miner._on_chat({"player": "alex", "message": "@serf messaging"})
+        r2 = miner.g.said[-1].startswith("messaging between your serfs is off")
+        team.set_messaging("own")
+        miner.orders.append(__import__("jev.actor", fromlist=["Order"]).Order(1, "mine 20 stone", "alex", "plan", []))
+        miner.next_id = 2
+        await team.message(builder, "miner", "work", "Bring 50 coal to the chest at [gps=1,1]")
+        await miner._on_chat({"player": "alex", "message": "@miner cancel #2"})
+        req = miner.order_by_id(2)
+        r3 = (req.status == "cancelled" and miner.g.said[-1].startswith("dropped #2 (builder's request): Bring 50 coal")
+              and miner.g.said[-2].startswith("→ builder: cancelled, #2") and "is cancelled" in builder.inbox[-1][2])
+        await miner._on_chat({"player": "alex", "message": "@miner cancel #9"})
+        r4 = miner.g.said[-1] == "I have no open order #9"
+        return [r1, r2, r3, r4, len(reads) == 1]
+    got = _a.run(run())
+    check("messaging commands: on and off, which it is, cancel one order (a request's asker hears), an unknown number",
+          all(got), got)
+
+
+def test_messaging_planner_tools_and_saved_orders():
+    import tempfile
+    from jev.actor import Actor, Order
+    from jev.thinker import TEAM_TOOLS, TOOLS, Thinker
+
+    async def plan(p, r):
+        pass
+    th = Thinker("serf", {}, plan, Path(tempfile.mkdtemp()))
+    alone = th._tool_specs() == TOOLS
+    th.tools.update({"serfs": None, "message": None})
+    team = th._tool_specs() == TOOLS + TEAM_TOOLS
+    a = Actor(type("G", (), {"you": "alex", "away": False})(), None, Path(tempfile.mkdtemp()), "miner", think=False)
+    a.orders_path = Path(tempfile.mkdtemp()) / "orders.json"
+    o = Order(4, "Bring coal", "builder", "plan", [])
+    o.asked_by = "builder"
+    a.orders, a.next_id = [o], 5
+    a.save_orders()
+    back = a.load_orders()
+    kept = len(back) == 1 and back[0].asked_by == "builder"
+    check("messaging: the planner's tools are as before without a team and gain serfs and message in one; a saved "
+          "request keeps who asked", alone and team and kept, (alone, team, kept))
+
+
+def test_messaging_inbox_in_every_order_turn():
+    """Unread messages go to every planner turn for an order (a part's report too), once."""
+    import asyncio as _a
+    import tempfile
+    from types import SimpleNamespace
+    from jev.actor import Actor, Order
+
+    async def run():
+        a = Actor(type("G", (), {"you": "alex", "away": False})(), None, Path(tempfile.mkdtemp()), "builder",
+                  think=False)
+        sent = []
+
+        def ask(req):
+            sent.append(req)
+            a._plan_waiters[req.order_id].set_result({"steps": []})
+        a.thinker = SimpleNamespace(ask=ask, stats=SimpleNamespace(usage_limited=False))
+        o = Order(1, "get miner to mine stone", "alex", "plan", [])
+        o.plans = 1
+        a.inbox.append((time.time(), "miner", 'your request #3 "mine 5 stone" is done'))
+        await a._ask_plan(o, "A part of your plan is done.")
+        await a._ask_plan(o, "Next part?")
+        return (sent[0].kind == "report" and 'your request #3 "mine 5 stone" is done' in sent[0].text
+                and "your request" not in sent[1].text and not a.inbox)
+    got = _a.run(run())
+    check("messaging: unread messages reach a report turn for an order, once", got, got)
 
 
 def test_profile_commands_parse():

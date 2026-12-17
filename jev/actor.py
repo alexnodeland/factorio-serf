@@ -101,6 +101,8 @@ class Order:
     project: "Project | None" = None  # the project that gave this order (jev/project.py)
     asked: str | None = None  # a question the serf asked while on it: the order is done only in part
     acked: str = ""  # what it said when it took the order: "now" (it starts at once) or "queued" (it waited)
+    asked_by: str | None = None  # a fellow serf that asked for it (jev/team.py message, kind work): runs after the
+    # player's own orders and Todo tasks, and that serf hears how it ended
 
     @property
     def focus(self):
@@ -209,6 +211,7 @@ class Actor(FastPaths):
         # brings their own serf on their own Claude login, and every app hears every line.
         self.share = False
         self.team = None  # jev/team.py, when the app runs several serfs: it can hand a new order to an idle one
+        self.inbox: list[tuple[float, str, str]] = []  # messages from fellow serfs not yet read (time, from, text)
         self._told_not_mine: set[str] = set()
         self.last_said_t = 0.0
         self.metrics = {"orders": 0, "fast_path": 0, "plans": 0, "steps_ok": 0, "steps_failed": 0,
@@ -340,6 +343,52 @@ class Actor(FastPaths):
         """The serfs this app runs: the team's, or just this one."""
         return list(self.team.actors.values()) if self.team else [self]
 
+    # ------------------------------------------------------------------ fellow serfs (jev/team.py)
+    def _team_tools(self) -> dict:
+        async def serfs(a):
+            return json.dumps(await self.team.registry(self), separators=(",", ":"), default=str)
+
+        async def message(a):
+            return await self.team.message(self, str(a.get("to") or ""), str(a.get("kind") or "note"),
+                                           str(a.get("text") or ""))
+        return {"serfs": serfs, "message": message}
+
+    def _inbox_words(self) -> str:
+        """Messages from fellow serfs it hasn't read, for the planner's next turn (read once)."""
+        if not getattr(self, "inbox", None):  # (stand-ins for the actor in tests have none)
+            return ""
+        now = time.time()
+        lines = [f"{now - t:.0f}s ago {who}: {text}" for t, who, text in self.inbox[-8:]]
+        self.inbox.clear()
+        return "\n\nMessages from your fellow serfs since you last looked: " + "; ".join(lines)
+
+    async def _team_command(self, msg: str) -> bool:
+        """The owner's "@serf messaging [off|own]" and "@miner cancel #3": handled by code. False otherwise."""
+        text = re.sub(r"^\s*(?:@\S+[\s,:]*)*", "", msg).strip()
+        m = re.fullmatch(r"messaging(?:\s+(off|own|on))?\W*", text, re.I)
+        if m:
+            team = getattr(self, "team", None)
+            if not team:
+                await self.say("messaging is between the serfs one app runs (a player's own app)")
+            elif m.group(1):
+                team.set_messaging("off" if m.group(1).lower() == "off" else "own")
+                await self.say("ok, your serfs can message each other now (asking for work too)"
+                               if team.messaging == "own" else "ok, your serfs won't message each other")
+            else:
+                await self.say(f"messaging between your serfs is {team.messaging} (@serf messaging own / off)")
+            return True
+        m = re.fullmatch(r"(?:cancel|drop)\s+#?(\d+)\W*", text, re.I)
+        if m:
+            o = self.order_by_id(int(m.group(1)))
+            if not o or o.status not in ("new", "working", "thinking"):
+                await self.say(f"I have no open order #{m.group(1)}")
+            else:
+                await self.drop_order(o, "cancelled by its player")
+                await self.say(f"dropped #{o.id}" + (f" ({o.asked_by}'s request)" if o.asked_by else "")
+                               + f": {short_text(o.text)}")
+            return True
+        return False
+
     def _profiles_lines(self) -> list[str]:
         """The profiles, for chat: one line each (name, who has it, summary), or the names alone when there are many."""
         ps = profiles.all_profiles()
@@ -459,12 +508,13 @@ class Actor(FastPaths):
         await self.g.say(text)
 
     # ------------------------------------------------------------------ orders and projects
-    async def add_order(self, msg: str, speaker: str) -> Order:
-        """An order that didn't come through chat (a project's, a Todo List task): read for its playbook the same way."""
+    async def add_order(self, msg: str, speaker: str, asked_by: str | None = None) -> Order:
+        """An order that didn't come through chat (a project's, a Todo List task, a fellow serf's request): read for
+        its playbook the same way."""
         d = await self._read_chat(speaker, msg, True, assigned=True)
         playbook, multi = d.playbook, d.multi
         o = Order(self.next_id, msg, speaker, playbook, [(float(a), float(b)) for a, b in GPS.findall(msg)])
-        o.multi = multi
+        o.multi, o.asked_by = multi, asked_by
         self.next_id += 1
         self.orders.append(o)
         self.metrics["orders"] += 1
@@ -516,6 +566,8 @@ class Actor(FastPaths):
         except Exception:  # noqa: BLE001
             pass
         if self.thinker:
+            if getattr(self, "team", None):  # one app runs this player's serfs: the planner can see and message them
+                self.thinker.tools.update(self._team_tools())
             await self.thinker.start()
         self.load_state()
         resumed = self.load_orders()
@@ -549,7 +601,7 @@ class Actor(FastPaths):
         keep = [{"id": o.id, "text": o.text, "speaker": o.speaker, "playbook": o.playbook,
                  "points": [list(p) for p in o.points], "notes": o.notes, "t": o.t, "status": o.status,
                  "history": [h[:600] for h in o.history[-2:]], "todo_id": o.todo_id, "todo_rank": o.todo_rank,
-                 "speaker_at": list(o.speaker_at) if o.speaker_at else None}
+                 "speaker_at": list(o.speaker_at) if o.speaker_at else None, "asked_by": o.asked_by}
                 for o in self.orders if o.status in ("new", "working", "thinking") and not o.project]
         d = {"next_id": self.next_id, "saved": time.time(), "orders": keep}
         key = json.dumps({**d, "saved": 0}, sort_keys=True, default=str)
@@ -585,6 +637,8 @@ class Actor(FastPaths):
                 o.todo_id, o.todo_rank = int(x["todo_id"]), int(x.get("todo_rank") or 0)
             if x.get("speaker_at"):
                 o.speaker_at = tuple(x["speaker_at"])
+            if x.get("asked_by"):
+                o.asked_by = str(x["asked_by"])
             if x.get("status") in ("working", "thinking"):
                 o.notes.append("(the serf restarted while on this order: what it built for it is still there)")
             if x.get("history"):  # what the last tries found (live test: a resumed order retried what had just failed)
@@ -698,6 +752,8 @@ class Actor(FastPaths):
                 return
         if mine and owner and (named or re.search(r"@(?:serf|all)\b", msg, re.I)) and await self._profile_command(msg):
             return
+        if mine and owner and (named or re.search(r"@serf\b", msg, re.I)) and await self._team_command(msg):
+            return
         if mine and owner and (named or re.search(r"@serf\b", msg, re.I)) and await self._settings_command(msg):
             return
         if self.g.away:
@@ -781,6 +837,7 @@ class Actor(FastPaths):
                 x.status = "cancelled"
             if dropped:
                 self.log({"kind": "dropped", "orders": [x.id for x in dropped]})
+                await self._requests_ended(dropped)
             await self.g.cancel("player said stop")
             if self.project and self.project.active:
                 self.project.stop(f"stopped by {speaker}")
@@ -798,7 +855,7 @@ class Actor(FastPaths):
                 await self.say(d.reply)
             # (no order id: its words-only answer once closed the order being worked on)
             self.thinker.ask(Request("question", f"{speaker} asked in chat: \"{msg}\"\n{await self._where_words()}"
-                                     f"{self._orders_words()}{self._plan_words()}\n"
+                                     f"{self._orders_words()}{self._plan_words()}{self._inbox_words()}\n"
                                      "Answer briefly with the say tool (look first only if you need to; check facts "
                                      "like research and what's built before saying what's missing). Don't submit a "
                                      "plan unless they asked for work.", None))
@@ -996,18 +1053,18 @@ class Actor(FastPaths):
                   for p, (x, y, sf, t) in self.pings.items() if now - t < 900]
         return ("Players' last map pings: " + "; ".join(recent) + ".") if recent else ""
 
+    def _queue_key(self, x) -> tuple:
+        """Orders given in chat (and the serf's own) first, oldest first; then Todo List tasks in the list's order, so
+        a player's sort arrows set what comes first; then fellow serfs' requests, oldest first."""
+        kind = 2 if x.asked_by else 1 if x.todo_id is not None else 0
+        return kind, x.todo_rank if kind == 1 else 0, self.orders.index(x)
+
     def _next_order(self, queued: list | None = None):
-        """What runs next: orders given in chat (and the serf's own), oldest first; then Todo List tasks in the list's
-        order, so a player's sort arrows set what comes first."""
         q = [x for x in self.orders if x.status == "new"] if queued is None else queued
-        chat = [x for x in q if x.todo_id is None]
-        if chat:
-            return chat[0]
-        return min(q, key=lambda x: x.todo_rank) if q else None
+        return min(q, key=self._queue_key) if q else None
 
     def queue_position(self, o, queued: list) -> int:
-        order = sorted(queued, key=lambda x: (x.todo_id is not None, x.todo_rank if x.todo_id is not None else 0,
-                                              self.orders.index(x)))
+        order = sorted(queued, key=self._queue_key)
         return order.index(o) + 1 if o in order else len(order) + 1
 
     def order_by_id(self, oid: int):
@@ -1018,7 +1075,19 @@ class Actor(FastPaths):
         o.status = "cancelled"
         self.log({"kind": "dropped", "orders": [o.id], "why": why})
         if was in ("working", "thinking") and o is self.current:
-            await self.g.cancel(why)
+            await self.g.cancel(why)  # (the work loop tells a requester when the order ends)
+        elif was == "new":
+            await self._requests_ended([o])
+
+    async def _requests_ended(self, orders: list) -> None:
+        """Fellow serfs' requests that ended without running (dropped from the queue): the serf that asked hears."""
+        team = getattr(self, "team", None)
+        for o in orders:
+            if o.asked_by and team:
+                try:
+                    await team.request_ended(self, o)
+                except Exception as e:  # noqa: BLE001
+                    self.log({"kind": "error", "where": "request_ended", "error": repr(e)})
 
     async def _flag(self, speaker: str, note: str) -> None:
         """Live testing: "! that was wrong, I meant..." marks this moment for the developer. Logged with what the serf
@@ -1081,6 +1150,13 @@ class Actor(FastPaths):
                 role = f", the {sib.profile.name}" if sib and sib.profile else ""
                 whose = (f" (also {a['owner']}'s, your fellow serf{role})"
                          if a.get("owner") == getattr(self.g, "you", None) else f" ({a['owner']}'s)")
+                if sib:  # its own orders, not just the job running now
+                    cur = sib.current if sib.current and sib.current.status in ("working", "thinking") else None
+                    if cur:
+                        doing = (f"on #{cur.id} \"{cur.text[:80]}\"" + (f" for {cur.asked_by}" if cur.asked_by else "")
+                                 + f" ({doing})")
+                    n = sum(1 for x in sib.orders if x.status == "new")
+                    a = {**a, "queued": n}
             out.append(f"{a['name']}{whose} at {fmt_xy(pos)}: " + doing
                        + (f", {a['queued']} queued" if a.get("queued") else ""))
         if not out:
@@ -1101,9 +1177,13 @@ class Actor(FastPaths):
         queued" while two were)."""
         cur = self.current if self.current and self.current.status in ("working", "thinking") else None
         q = [x for x in self.orders if x.status == "new"]
-        out = "Your orders: " + (f"working on #{cur.id} \"{cur.text[:160]}\" ({cur.status})" if cur else "none running")
+        def by(x):
+            return f" (for {x.asked_by})" if x.asked_by else ""
+        out = "Your orders: " + (f"working on #{cur.id} \"{cur.text[:160]}\"{by(cur)} ({cur.status})" if cur
+                                 else "none running")
         if q:
-            out += "; queued: " + "; ".join(f"#{x.id} \"{x.text[:120]}\"" for x in q[:5])
+            out += "; queued: " + "; ".join(f"#{x.id} \"{x.text[:120]}\"{by(x)}"
+                                            for x in sorted(q, key=self._queue_key)[:5])
         return out + "."
 
     # ------------------------------------------------------------------ work
@@ -1149,6 +1229,7 @@ class Actor(FastPaths):
                 self.runner.abort = None
             self.log({"kind": "order_end", "order": o.id, "status": o.status, "secs": round(time.time() - t0, 1),
                       "plans": o.plans})
+            await self._requests_ended([o])
             if self.on_order_end:
                 try:
                     await self.on_order_end(o, time.time() - t0)
@@ -1201,7 +1282,7 @@ class Actor(FastPaths):
             except Exception:  # noqa: BLE001
                 pass
         await self.g.status(text="")  # the task line shows the order; steps fill this in
-        if o.project is None and o.speaker != self.name and self.thinker and self.allow_projects \
+        if o.project is None and o.speaker != self.name and not o.asked_by and self.thinker and self.allow_projects \
                 and OBVIOUS.search(o.text):
             goal = re.sub(r"@\S+\s*", "", o.text).strip()
             r = self.start_project(goal, o.speaker)
@@ -1754,6 +1835,8 @@ class Actor(FastPaths):
         fut = asyncio.get_running_loop().create_future()
         self._plan_waiters[o.id] = fut
         o.status = "thinking"
+        text += self._inbox_words()  # every turn for an order: a reply it waits for can come in mid-order (live test:
+        # the builder waited for the miner's result, which only a new order's turn would have shown it)
         self.thinker.ask(Request("order" if o.plans == 0 else "report", text, o.id, effort=effort))
         if o.plans == 0 and self.prefetch:
             self._prefetching = asyncio.create_task(self._prefetch(o))
@@ -1762,7 +1845,7 @@ class Actor(FastPaths):
         told = 0
         # a player's own order hears how it's going (a project's or the planner's own orders don't: 30 Oct, 7 of 7
         # "still working out the layout" lines were for orders the player never gave)
-        mine = o.speaker not in (self.name, "planner", "project") and o.project is None
+        mine = o.speaker not in (self.name, "planner", "project") and o.project is None and not o.asked_by
         while True:
             try:
                 plan = await asyncio.wait_for(asyncio.shield(fut), 10)
@@ -1789,6 +1872,10 @@ class Actor(FastPaths):
 
     def _order_context(self, o: Order) -> str:
         parts = [self.mod_limits] if getattr(self, "mod_limits", "") else []
+        if o.asked_by:
+            parts.append(f"This order is a request from {o.asked_by}, your fellow serf (same player), not from your "
+                         "player: it runs after your player's own orders, and it hears how it ends. Do it as asked; "
+                         "if it can't be done, say why in a line. Don't pass it on to another serf.")
         if o.focus:
             parts.append(f"The order points at {fmt_xy(o.focus)}" + (f" (and {', '.join(fmt_xy(p) for p in o.points[1:])})"
                                                                      if len(o.points) > 1 else "") + ".")
