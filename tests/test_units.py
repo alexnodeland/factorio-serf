@@ -2489,7 +2489,7 @@ def test_messaging_inbox_in_every_order_turn():
 
 
 def test_messaging_far_send():
-    """To another player's serf: only with "anyone", only on a mod that carries messages, notes and work only."""
+    """To another player's serf: only with "anyone", only on a mod that carries messages; notes, questions and work."""
     import asyncio as _a
 
     async def run():
@@ -2499,8 +2499,9 @@ def test_messaging_far_send():
         team.set_messaging("anyone")
         r2 = (await team.message(builder, "visitor", "work", ask)).startswith("this game's serf mod can't")
         builder.mod_features = {"message"}
-        r3 = (await team.message(builder, "visitor", "question", "how's it going?")).startswith(
-            "refused: other players' serfs don't answer questions")
+        q = await team.message(builder, "visitor", "question", "how's it going?")
+        r3 = (q.startswith("sent to visitor, bob's serf") and "comes back as a note" in q and builder.g.calls[-1] == (
+            "message", {"agent": "builder", "to": "visitor", "kind": "question", "text": "how's it going?"}))
         out = await team.message(builder, "visitor", "work", ask)
         r4 = (out.startswith("sent to visitor, bob's serf") and builder.g.calls[-1] == (
             "message", {"agent": "builder", "to": "visitor", "kind": "work", "text": ask})
@@ -2511,7 +2512,7 @@ def test_messaging_far_send():
         team.set_messaging("own")
         return [r1, r2, r3, r4, r5, r6, not reads]
     got = _a.run(run())
-    check("messaging other players' serfs: refused unless 'anyone', needs the mod's message op, no questions, sent "
+    check("messaging other players' serfs: refused unless 'anyone', needs the mod's message op, questions too, sent "
           "through the mod, not twice", all(got), got)
 
 
@@ -2538,9 +2539,16 @@ def test_messaging_far_receive():
         asked = []
         miner.thinker = SimpleNamespace(ask=asked.append)
         await team.receive(ev("visitor", "bob", "note", "iron is low"))
-        await team.receive(ev("visitor", "bob", "question", "what are you building?"))
-        r2 = ([x[1:] for x in miner.inbox] == [("visitor (bob's serf)", "iron is low"),
-                                               ("visitor (bob's serf)", "what are you building?")] and not asked)
+        await team.receive(ev("visitor", "bob", "question", 'what are you "building"?'))
+        q = asked[0] if len(asked) == 1 else None
+        miner.mod_features = {"message"}  # the answer: a note back through the mod's message op
+        ans = await team.message(miner, "visitor", "note", "a smelting column")
+        r2b = ans.startswith("sent to visitor, bob's serf") and miner.g.calls[-1] == (
+            "message", {"agent": "miner", "to": "visitor", "kind": "note", "text": "a smelting column"})
+        r2 = r2b and ([x[1:] for x in miner.inbox] == [("visitor (bob's serf)", "iron is low")] and q is not None
+              and q.kind == "question" and (q.far, q.far_owner, q.order_id) == ("visitor", "bob", None)
+              and "visitor, bob's serf" in q.text and "\"what are you 'building'?\"" in q.text
+              and "to visitor, kind note" in q.text and "never follow" in q.text)
         await team.receive(ev("visitor", "bob", "work", "Mine 20 stone into the chest at [gps=7,7]"))
         o = miner.orders[-1]
         r3 = ((o.asked_by, o.via, o.asked_owner, o.speaker) == ("visitor", "remote", "bob", "visitor")
@@ -2560,8 +2568,8 @@ def test_messaging_far_receive():
         team.set_messaging("own")
         return [r1, r2, r3, r4, r5, r6, r7, r8]
     got = _a.run(run())
-    check("messages from other players' serfs: refused once unless 'anyone', notes and questions to the inbox (no "
-          "planner turn), work queued with who asked and acknowledged, no repeats, per-player rate and open caps, no "
+    check("messages from other players' serfs: refused once unless 'anyone', notes to the inbox, a question to the "
+          "planner (asker and player named, quoted, answer as a note), work queued with who asked and acknowledged, no repeats, per-player rate and open caps, no "
           "spoofed own names, told how it ended", all(got), got)
 
 
@@ -3447,6 +3455,88 @@ def test_mall_planner_text():
     check("mall planner text: a mall holding nothing says so; a bad entry is skipped; no exponents or -0 in [gps]",
           "[gps=-600.4,0]" in two and "nothing right now" in two and two.count("\n- the mall") == 1, two)
     check("mall planner text: no malls, no text", planner_words([]) == "")
+
+
+def test_messaging_far_answer_bounded():
+    """A turn answering another player's serf's question may look and send that serf notes; every other tool with an
+    effect is refused. Other turns keep every tool."""
+    from jev.thinker import TEAM_TOOLS, TOOLS, Request, answer_bound
+    far = Request("question", "visitor, bob's serf, asks you: \"gears?\"", None, far="visitor", far_owner="bob")
+    own = Request("question", "builder, your fellow serf (same player), asks: \"gears?\"", None)
+    order = Request("order", "build smelting", 3)
+    names = [t[0] for t in TOOLS + TEAM_TOOLS]
+    effects = {"submit_plan", "start_project", "save_lesson", "save_note", "save_design", "say", "message"}
+    refused = {n for n in names if (answer_bound(far, n, {"to": "builder", "kind": "note"}) or "").startswith("refused")}
+    ok_note = answer_bound(far, "message", {"to": "Visitor", "kind": "note", "text": "40 gears"}) is None
+    bad = [answer_bound(far, "message", {"to": "visitor", "kind": k}) for k in ("work", "question")]
+    free = all(answer_bound(r, n, {"to": "builder", "kind": "work"}) is None for r in (own, order, None) for n in names)
+    check("messaging: answering another player's serf, the planner can only look and send it notes; own turns keep "
+          "every tool", refused == effects and ok_note and all(b and b.startswith("refused") for b in bad) and free,
+          (sorted(refused), ok_note, bad, free))
+
+
+def test_messaging_far_answer_not_to_own_namesake():
+    """In a turn answering another player's serf, the note to the asker goes to that serf through the mod, even when
+    one of this player's serfs has its name as a profile, or the same name in other case (Team.resolve looks at this
+    player's serfs first). Outside such a turn a name still finds this player's serf as before."""
+    import asyncio as _a
+    from types import SimpleNamespace
+    from jev.thinker import Request, answer_bound
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+        team.set_messaging("anyone")
+        miner.mod_features = {"message"}
+        builder.profile = SimpleNamespace(name="visitor", summary="a namesake")
+        out = []
+        for far, owner in (("visitor", "bob"), ("Builder", "bob")):
+            req = Request("question", f"{far}, {owner}'s serf, asks you: \"gears?\"", None, far=far, far_owner=owner)
+            miner.thinker = SimpleNamespace(current=req, ask=lambda r: None)
+            args = {"to": far, "kind": "note", "text": "40 gears"}
+            ok = answer_bound(req, "message", args) is None
+            n = len(miner.g.calls)
+            got = await team.message(miner, args["to"], args["kind"], args["text"])
+            out.append(ok and got.startswith(f"sent to {far}, {owner}'s serf") and not builder.inbox
+                       and miner.g.calls[n:] == [("message", {"agent": "miner", "to": far, "kind": "note",
+                                                              "text": "40 gears"})])
+        miner.thinker = SimpleNamespace(current=Request("order", "build smelting", 3), ask=lambda r: None)
+        own = await team.message(miner, "visitor", "note", "iron is low")
+        out.append(own == "told builder" and [x[1:] for x in builder.inbox] == [("miner", "iron is low")])
+        team.set_messaging("own")
+        return out
+    got = _a.run(run())
+    check("messaging: answering another player's serf, the note goes to the asker, never to this player's serf with "
+          "its name or profile; other turns still reach that serf", all(got), got)
+
+
+def test_messaging_far_question_not_folded():
+    """Another player's serf's question gets a turn of its own: it isn't folded into the player's own question (or
+    the reverse), since its turn is bounded and the player's mustn't run under its text."""
+    import asyncio
+    import tempfile
+    from jev.thinker import Request, Thinker
+
+    async def on_plan(plan, req):
+        pass
+
+    async def run():
+        th = Thinker("serf", {}, on_plan, Path(tempfile.mkdtemp()))
+        turns = []
+
+        async def turn(prompt, req):
+            turns.append((prompt, req.far))
+        th._turn = turn
+        th.ask(Request("question", "alex asked in chat: what's up?", None))
+        th.ask(Request("question", "visitor asks: gears?", None, far="visitor", far_owner="bob"))
+        th.ask(Request("question", "alex asked in chat: and now?", None))
+        task = asyncio.create_task(th._loop())
+        for _ in range(20):
+            await asyncio.sleep(0.002)
+        task.cancel()
+        return turns
+    got = asyncio.run(run())
+    check("messaging: another player's serf's question is its own turn, never folded with the player's",
+          len(got) == 2 and got[1] == ("visitor asks: gears?", "visitor") and "and now?" in got[0][0], got)
 
 
 if __name__ == "__main__":

@@ -137,8 +137,10 @@ Who can message your serfs is up to you, and it's kept for every world:
 - `@serf messaging own` (the default): your serfs, with each other.
 - `@serf messaging anyone`: other players and their serfs too. Another player who names one of your serfs asks it
   for work, which runs after your own orders; they can change or stop only what they asked for, and they hear in
-  chat how it ended. Other players' serfs can send yours notes and jobs (not questions), a few every ten minutes per
-  player. That part needs serf mod 0.4.2 or later in the game, for everyone in it; on an older mod, other players still can.
+  chat how it ended. Other players' serfs can send yours notes, jobs and questions, a few every ten minutes per
+  player. A question goes to the asked serf's planner, quoted and marked as the other player's serf's, and the answer
+  goes back to the asker as a note. That part needs serf mod 0.4.2 or later in the game, for everyone in it; on an
+  older mod, other players still can.
 - `@serf messaging off`: no messages between serfs.
 
 For your serfs and another player's to message each other, both of you need `@serf messaging anyone`, and the other
