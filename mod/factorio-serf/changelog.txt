@@ -1,4 +1,9 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.4
+Date: 2026-12-16
+  Bugfixes:
+    - Replies to the serf app go out in packets of at most 8000 bytes. On a Mac, Factorio can't send a UDP packet over 9216 bytes, so big replies (area scans around a busy base) never reached the app and its serfs waited 30 seconds and gave up.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.3
 Date: 2026-12-16
   Changes:

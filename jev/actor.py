@@ -37,10 +37,17 @@ from .world import CHESTS, World, fmt_xy, items_words
 log = logging.getLogger("jev.actor")
 
 GPS = re.compile(r"\[gps=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)(?:,[^\]]*)?\]")
+def big_replies_words(ver: str) -> str:
+    """The line to the player when this Mac loses the mod's big replies (the mod prints at most 300 characters)."""
+    return (f"On this Mac, big replies from the game get lost (serf mod {ver} sends packets over macOS's 9 KB "
+            "limit), so large looks around the base fail. Fix: serf mod 0.4.4 for everyone in the game, or run sudo "
+            "sysctl -w net.inet.udp.maxdgram=65535 in Terminal and restart Factorio.")
+
+
 def crash_reason(e: Exception) -> str:
     """Why an order stopped on an error, in a line for the player (and for a serf that asked for it)."""
     if isinstance(e, RconError):
-        return f"the game stopped answering ({e})"[:200]
+        return (str(e) if "too big" in str(e) else f"the game stopped answering ({e})")[:200]
     return f"an error in the serf app ({type(e).__name__}: {e})"[:200]
 
 
@@ -608,6 +615,7 @@ class Actor(FastPaths):
                                    "in it yet (mine rocks by hand; ask players what places are for).")
         except Exception:  # noqa: BLE001
             pass
+        await self._check_big_replies()
         if self.thinker:
             if getattr(self, "team", None):  # one app runs this player's serfs: the planner can see and message them
                 self.thinker.tools.update(self._team_tools())
@@ -2271,6 +2279,25 @@ class Actor(FastPaths):
         if self.thinker and self.thinker.busy:
             return "thinking", ""
         return "waiting", ""
+
+    async def _check_big_replies(self) -> None:
+        """A mod before 0.4.4 sends replies in packets a Mac can't send (jev/udp.py): its big scans never arrive. Say so
+        once, to this app's player, with the fix; and a lookup lost that way fails at once instead of being asked
+        again (12-16: each lost scan was asked twice, a minute gone)."""
+        from .udp import UdpCrew, drops_big_replies
+        if "small_packets" in self.mod_features or not isinstance(self.g.crew, UdpCrew) or not drops_big_replies():
+            return
+        self.g.big_replies_lost = True
+        src = self.g.hub or self.g
+        if getattr(src, "warned_big_replies", False):
+            return
+        src.warned_big_replies = True
+        msg = big_replies_words(".".join(map(str, getattr(self, "mod_version", ()))) or "?")
+        log.warning(msg)
+        try:
+            await self.g.call("tell", text=msg)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _board_loop(self) -> None:
         last = None

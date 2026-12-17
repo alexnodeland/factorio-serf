@@ -2701,6 +2701,139 @@ def test_lost_lookup_asked_again():
           all(got), got)
 
 
+def test_udp_packets_fit_a_mac():
+    """macOS sends no UDP packet bigger than the socket's send buffer (9216 bytes by default): the app raises its own,
+    so a big request goes out; a packet that still can't go fails only its own call, not every call waiting."""
+    import asyncio as _a
+    import json as _j
+    import socket as _s
+    from jev.udp import UdpCrew
+
+    async def run():
+        srv = _s.socket(_s.AF_INET, _s.SOCK_DGRAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.setblocking(False)
+        srv.setsockopt(_s.SOL_SOCKET, _s.SO_RCVBUF, 8 << 20)
+        loop = _a.get_running_loop()
+        sizes = []
+
+        def answer():
+            while True:
+                try:
+                    data, addr = srv.recvfrom(70000)
+                except BlockingIOError:
+                    return
+                sizes.append(len(data))
+                head, _, body = data.partition(b"\n")
+                _, rid, i, n = head.decode().split()
+                if i == n:
+                    op = "slow" if b'"op":"slow"' in body else "any"
+                    reply = (f"CC1 {rid} 1 1\n".encode() + _j.dumps({"ok": True, "data": {"got": len(body)}}).encode())
+                    if op == "slow":
+                        loop.call_later(0.3, srv.sendto, reply, addr)
+                    else:
+                        srv.sendto(reply, addr)
+        loop.add_reader(srv.fileno(), answer)
+        c = UdpCrew(port=srv.getsockname()[1])
+        try:
+            await c.connect()
+            r1 = (await c.call("board", timeout=3, pad="x" * 20000)).get("got", 0) > 20000  # one 20 KB packet
+            r2 = (await c.call("act", timeout=5, pad="y" * 300000)).get("got", 0) > 0  # several packets
+            slow = _a.ensure_future(c.call("slow", timeout=3))
+            await _a.sleep(0.05)  # it's out, waiting for its reply
+            c.chunk = 70000  # bigger than any UDP packet: this one can't go out anywhere
+            try:
+                await c.call("act", timeout=3, pad="z" * 69000)
+                r3 = False
+            except Exception as e:  # noqa: BLE001
+                r3 = "too big to send" in str(e)
+            c.chunk = 60000
+            r4 = (await slow).get("got", 0) > 0  # the call already waiting got its reply
+            r5 = (await c.call("ping", timeout=3)).get("got", 0) > 0  # and the link still works
+            return [r1, r2, r3, r4, r5]
+        finally:
+            loop.remove_reader(srv.fileno())
+            await c.close()
+            srv.close()
+    got = _a.run(run())
+    check("big requests reach the game from a Mac; a packet too big fails only its own call", all(got), got)
+
+
+def test_old_mod_on_a_mac():
+    """A mod before 0.4.4 sends replies in packets a Mac can't send: the app tells its player once, with the fix, and a
+    lookup lost while the game answers polls fails at once (asked again it's lost again) with that reason."""
+    import asyncio as _a
+    import sys as _sys
+    from types import SimpleNamespace
+    import jev.udp as udp
+    from jev.actor import Actor, big_replies_words, crash_reason
+    from jev.game import Game
+    from jev.rcon import RconError
+
+    platform = _sys.platform
+    try:
+        _sys.platform = "linux"
+        r0 = udp.drops_big_replies() is False  # only a Mac has the 9 KB limit
+    finally:
+        _sys.platform = platform
+
+    tells = []
+
+    async def call(op, **kw):
+        tells.append((op, kw.get("text", "")))
+        return {}
+    hub = SimpleNamespace(last_poll=time.time())
+    real = udp.drops_big_replies
+    udp.drops_big_replies = lambda: True
+    try:
+        a1 = SimpleNamespace(mod_features={"message"}, mod_version=(0, 4, 3),
+                             g=SimpleNamespace(crew=udp.UdpCrew(), hub=hub, big_replies_lost=False, call=call))
+        a2 = SimpleNamespace(mod_features={"message"}, mod_version=(0, 4, 3),
+                             g=SimpleNamespace(crew=udp.UdpCrew(), hub=hub, big_replies_lost=False, call=call))
+        new = SimpleNamespace(mod_features={"message", "small_packets"}, mod_version=(0, 4, 4),
+                              g=SimpleNamespace(crew=udp.UdpCrew(), hub=SimpleNamespace(), big_replies_lost=False,
+                                                call=call))
+        for a in (a1, a2, new):
+            _a.run(Actor._check_big_replies(a))
+    finally:
+        udp.drops_big_replies = real
+    r1 = a1.g.big_replies_lost and a2.g.big_replies_lost and not new.g.big_replies_lost
+    r2 = len(tells) == 1 and tells[0][0] == "tell" and "0.4.3" in tells[0][1] and "maxdgram=65535" in tells[0][1]
+    r3 = len(big_replies_words("10.20.30")) <= 300  # the mod prints 300 characters
+
+    class Crew:
+        def __init__(self):
+            self.calls = 0
+
+        async def call(self, op, timeout=30, **kw):
+            self.calls += 1
+            raise RconError(f"no reply to {op} in {timeout:.0f}s (game paused or closed?)")
+    g = Game(Crew(), "miner")
+    g.hub, g.big_replies_lost = hub, True
+    try:
+        _a.run(g.call("scan", radius=30))
+        r4 = False
+    except RconError as e:
+        r4 = g.crew.calls == 1 and "too big" in str(e) and crash_reason(e) == str(e)
+    return_ok = [r0, r1, r2, r3, r4]
+    check("an old mod on a Mac: one tip to the player, and a lost big reply fails at once, saying why",
+          all(return_ok), return_ok)
+
+
+def test_mod_packets_lua():
+    """The mod's own reply framing (tests/link_packets.lua), when a Lua is installed."""
+    import shutil
+    import subprocess
+    lua = shutil.which("lua5.4") or shutil.which("lua")
+    if not lua:
+        print("skip mod packet framing: no lua")
+        return
+    root = Path(__file__).resolve().parent.parent
+    r = subprocess.run([lua, str(root / "tests" / "link_packets.lua")], capture_output=True, text=True, timeout=60)
+    check("the mod's replies go out in packets a Mac can send (tests/link_packets.lua)", r.returncode == 0,
+          (r.stdout + r.stderr)[-400:])
+
+
 def test_profile_commands_parse():
     from jev.profiles import parse_command as p
     cases = [
