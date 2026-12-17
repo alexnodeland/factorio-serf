@@ -2348,7 +2348,7 @@ def test_messaging_work_requests():
         ask = "Bring 50 iron plates to the chest at [gps=10,5]"
         r = await team.message(builder, "miner", "work", ask)
         o = miner.orders[-1]
-        r1 = (o.asked_by == "builder" and o.speaker == "builder" and o.text == ask and o.acked == "queued"
+        r1 = (o.asked_by == "builder" and o.speaker == "builder" and o.text == ask and o.acked == "now"
               and "#1" in r and builder.g.said == [f"→ miner (work): {ask}"]
               and miner.g.said == ["→ builder: on it (#1)"])
         miner.orders.append(Order(2, "mine 20 stone", "alex", "plan", []))  # the player's order, given after it
@@ -2452,6 +2452,33 @@ def test_messaging_planner_tools_and_saved_orders():
     kept = len(back) == 1 and back[0].asked_by == "builder"
     check("messaging: the planner's tools are as before without a team and gain serfs and message in one; a saved "
           "request keeps who asked", alone and team and kept, (alone, team, kept))
+
+
+def test_messaging_inbox_in_every_order_turn():
+    """Unread messages go to every planner turn for an order (a part's report too), once."""
+    import asyncio as _a
+    import tempfile
+    from types import SimpleNamespace
+    from jev.actor import Actor, Order
+
+    async def run():
+        a = Actor(type("G", (), {"you": "alex", "away": False})(), None, Path(tempfile.mkdtemp()), "builder",
+                  think=False)
+        sent = []
+
+        def ask(req):
+            sent.append(req)
+            a._plan_waiters[req.order_id].set_result({"steps": []})
+        a.thinker = SimpleNamespace(ask=ask, stats=SimpleNamespace(usage_limited=False))
+        o = Order(1, "get miner to mine stone", "alex", "plan", [])
+        o.plans = 1
+        a.inbox.append((time.time(), "miner", 'your request #3 "mine 5 stone" is done'))
+        await a._ask_plan(o, "A part of your plan is done.")
+        await a._ask_plan(o, "Next part?")
+        return (sent[0].kind == "report" and 'your request #3 "mine 5 stone" is done' in sent[0].text
+                and "your request" not in sent[1].text and not a.inbox)
+    got = _a.run(run())
+    check("messaging: unread messages reach a report turn for an order, once", got, got)
 
 
 def test_profile_commands_parse():

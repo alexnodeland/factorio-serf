@@ -355,7 +355,7 @@ class Actor(FastPaths):
 
     def _inbox_words(self) -> str:
         """Messages from fellow serfs it hasn't read, for the planner's next turn (read once)."""
-        if not self.inbox:
+        if not getattr(self, "inbox", None):  # (stand-ins for the actor in tests have none)
             return ""
         now = time.time()
         lines = [f"{now - t:.0f}s ago {who}: {text}" for t, who, text in self.inbox[-8:]]
@@ -1835,6 +1835,8 @@ class Actor(FastPaths):
         fut = asyncio.get_running_loop().create_future()
         self._plan_waiters[o.id] = fut
         o.status = "thinking"
+        text += self._inbox_words()  # every turn for an order: a reply it waits for can come in mid-order (live test:
+        # the builder waited for the miner's result, which only a new order's turn would have shown it)
         self.thinker.ask(Request("order" if o.plans == 0 else "report", text, o.id, effort=effort))
         if o.plans == 0 and self.prefetch:
             self._prefetching = asyncio.create_task(self._prefetch(o))
@@ -1901,7 +1903,6 @@ class Actor(FastPaths):
         """Thinker plans, actor runs, code/Jev verify; failures and misses go back to the thinker (up to 4 plans)."""
         text = intro + "\n" + self._order_context(o)
         text += await self._others_words()
-        text += self._inbox_words()
         if o.focus:
             text += await self._tags_near(o.focus)
         if o.focus:

@@ -373,12 +373,12 @@ class Team:
             return f"asked {r.name}; the answer comes back as a message"
         was_busy = busy(r)
         o = await r.add_order(text, sender.name, asked_by=sender.name)
-        o.acked = "queued"
         ahead = r.queue_position(o, [x for x in r.orders if x.status == "new"]) - 1 + (1 if was_busy else 0)
+        o.acked = "queued" if ahead else "now"  # (one line when it starts at once, not "on it" and "starting on")
         await r.g.say(f"→ {sender.name}: "
                       + (f"queued as #{o.id}, {ahead} ahead of it" if ahead else f"on it (#{o.id})"))
         return (f"asked {r.name}: it's #{o.id} in its queue, after its player's own orders ({ahead} ahead of it). "
-                "You'll get a message when it ends.")
+                "How it ended comes in at your next turn for an order (nothing wakes you for it).")
 
     async def request_ended(self, r: Actor, o) -> None:
         """A fellow serf's request ended (done, failed or dropped): the serf that asked hears, in chat and its inbox."""
