@@ -1,4 +1,9 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.6
+Date: 2026-12-17
+  Changes:
+    - A serf can list every one of its team's gun turrets on its planet in one look, with the magazines in each and the ghosts of destroyed ones, so a gunner serf keeps them loaded without walking the base (a new read-only turrets request for the serf app; ping lists it).
+---------------------------------------------------------------------------------------------------
 Version: 0.4.5
 Date: 2026-12-17
   Changes:
