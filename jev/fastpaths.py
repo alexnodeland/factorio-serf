@@ -52,6 +52,11 @@ FISH_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five"
               "hundred": 100, "a hundred": 100, "a dozen": 12, "dozen": 12, "a stack of": 100, "a stack": 100}
 FISH_MAX = 500  # raw fish one order catches at most (100 fish)
 FISH_GIVE = re.compile(r"\b(?:bring|get|give|hand|fetch|grab)\s+(?:me|us)\b|\bgimme\b|\bto\s+me\b", re.I)
+# An order that says to catch ("catch 20 fish", "go fishing", "reel in 15") fishes; one that only asks for fish ("bring
+# me some fish", "I need 30 fish") takes what storage holds first and fishes for the rest (review of #13: "bring me
+# some fish" walked to the water with raw fish in the chests).
+FISH_CATCH = re.compile(r"\b(?:catch\w*|reel\w*|fishing)\b|\bgo(?:es|ing)?\s+(?:and\s+)?fish\b|^\W*fish\b"
+                        r"|\bfish\s+for\b", re.I)
 # Fishing among other jobs ("go fishing then build 10 drills", "get me 50 iron plates and some fish", "1) catch 20
 # fish 2) build 8 furnaces") isn't a fishing order: the fast path would fish, drop the rest and call it done. The order
 # splits at these joins; a part without fish in it may only be chatter about the catch ("and bring them to me").
@@ -467,13 +472,22 @@ class FastPaths:
             return False
 
     async def _quick_fish(self, o: Order, want: int) -> bool:
-        """A fishing order (fishing_order): code only, no model and no planner. The serf catches fish from the
-        nearest water with fish until it carries `want` more raw fish, says what it caught, and hands them over when
-        the order asks for them ("bring me 20 fish"). No fish within reach: it says so and the order fails."""
+        """A fishing order (fishing_order): code only, no model and no planner. One that says to catch ("catch 20
+        fish", "go fishing") catches fish from the nearest water with fish until the serf carries `want` more raw
+        fish; one that only asks for fish ("bring me some fish") takes what storage holds first and fishes for the
+        rest. It says what it got and hands them over when the order asks for them ("bring me 20 fish"). No fish
+        within reach: it says so and the order fails."""
         fish = -(-want // FISH_EACH)
-        await self.starting(o, f"fishing for {want} raw fish ({fish} fish)")
-        r = await self.runner.run({"do": "fish", "count": want})
-        got = int(r.get("got") or 0)
+        bare = re.sub(r"@\S+", " ", o.text or "")
+        have0 = (await self.runner.refresh_inventory()).get(FISH_ITEM, 0)
+        if FISH_CATCH.search(bare):
+            await self.starting(o, f"fishing for {want} raw fish ({fish} fish)")
+            r = await self.runner.run({"do": "fish", "count": want})
+        else:  # only asked for fish: what storage (robots, malls, chests) has first, then fishing for the rest
+            await self.starting(o, f"getting {want} raw fish: storage first, then fishing for the rest")
+            r = await self.runner.ensure(FISH_ITEM, have0 + want)
+        got = max(0, (await self.runner.refresh_inventory()).get(FISH_ITEM, 0) - have0)
+        caught = int(r.get("got") or 0) if r.get("got") is not None else 0
         self.log({"kind": "quick_fish", "order": o.id, "want": want, "ok": bool(r.get("ok")), "got": got,
                   "msg": str(r.get("msg") or "")[:300]})
         if o.status == "cancelled" or r.get("cancelled"):
@@ -493,7 +507,11 @@ class FastPaths:
             if not gave:
                 have = (await self.runner.refresh_inventory()).get(FISH_ITEM, 0)
                 gave = f", I carry {have}"
-            await self.say(f"done: caught {got} raw fish ({got // FISH_EACH} fish){gave}")
+            if caught >= got:
+                await self.say(f"done: caught {got} raw fish ({got // FISH_EACH} fish){gave}")
+            else:
+                how = f"{got - caught} from storage" + (f", caught {caught}" if caught else "")
+                await self.say(f"done: got {got} raw fish ({how}){gave}")
             return True
         o.fail_reason = str(r.get("msg") or "couldn't catch fish")[:300]
         await self.say(f"{o.fail_reason}{gave}")

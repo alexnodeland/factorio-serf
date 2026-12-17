@@ -67,11 +67,11 @@ Talk to it with `@serf`, for example:
 None of these need the planner: Sonnet reads the order (a few seconds) and code does it. A fishing order is read by
 code alone: the serf walks to the nearest water with fish (within 256 tiles) and catches the raw fish asked for (20
 with no number; each fish gives 5) from the shore, says what it caught, and hands them over when asked to bring them.
-Raw fish any other job needs comes from storage first, then by fishing. Anything it isn't sure of
-goes to the planner, which also looks over what the actor built by itself when it has nothing else to do. A plan that
-doesn't get there sends the next one at max thinking effort. Add `--no-think` to run with Sonnet and code only (also
-what happens when Opus hits a usage limit): chat then follows plain rules (a line with `@serf` is an order, "stop"
-stops).
+An order that only asks for fish (`bring me some fish`) and any other job that needs raw fish take it from storage
+first, then fish for the rest. Anything it isn't sure of goes to the planner, which also looks over what the actor
+built by itself when it has nothing else to do. A plan that doesn't get there sends the next one at max thinking
+effort. Add `--no-think` to run with Sonnet and code only (also what happens when Opus hits a usage limit): chat then
+follows plain rules (a line with `@serf` is an order, "stop" stops).
 
 It gets materials the way a player in a bot base does. When it stands in (or within 40 tiles of) a logistic
 network that has robots and holds the items, robots bring them. Otherwise it walks to chests, and it hand-crafts only
@@ -97,11 +97,11 @@ again for that item for 5 minutes. Tags are read at most once a minute, and othe
 With no `serf:mall` tag nothing changes. This needs no new mod.
 
 **Marked for removal:** things you mark with a deconstruction planner, it can find and pick up. `@serf clean up the
-items marked for removal, put them in the mall` works: its planner looks up where the marked things are (how many,
-in groups, with each one's position), picks up every marked thing in an area with what's inside, however many there
-are, and never anything that isn't marked, then puts the items where you said. The same lookup finds ghosts
-(planned buildings). With no place named it searches a few hundred tiles around the serf, not the whole planet. This
-needs no new mod.
+items marked for removal, put them in the mall` works: its planner looks up where the marked things are (how many, in
+groups, with each one's position), picks up every marked thing in an area with what's inside, however many there are,
+and never anything that isn't marked, then puts the items where you said. The same lookup finds ghosts (planned
+buildings). With no place named it searches 128 tiles around the serf (256 at most), not the whole planet. This needs
+no new mod.
 
 It also answers game questions from this game's own recipes and the Factorio wiki: `@serf how do I make plastic?`,
 `@serf what's on vulcanus?`. With mod 0.4.1 the answer opens in a window you can scroll and copy from (older mods: a

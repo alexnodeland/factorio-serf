@@ -4500,6 +4500,61 @@ def test_fishing_order():
           planned and not any(x.get("op") == "mine" for x in g.ops), (planned, g.ops))
 
 
+def test_fishing_order_storage_first():
+    """An order that only asks for fish ("bring me some fish", "I need 20 fish") takes what storage holds first and
+    fishes for the rest; one that says to catch ("catch 10 fish", "go fishing") fishes (review of #13)."""
+    import asyncio
+    from jev.actor import Actor, Order
+
+    def run(g, text):
+        async def go_():
+            a = Actor(g, None, Path(_tempfile.mkdtemp()), "serf", think=False)
+            a.thinker, a.allow_projects = None, False
+            o = Order(1, text, "alex", "plan", [])
+            return await a._do_order(o)
+        return asyncio.run(go_())
+
+    def mines(g):
+        return [x for x in g.ops if x.get("op") == "mine"]
+    g = _FishActorGame(fish=10, stored=50)
+    ok = run(g, "@serf bring me 10 fish")
+    check("fishing order: 'bring me 10 fish' with raw fish in storage takes them from there, catches none, hands "
+          "them over", ok and not mines(g) and g.stored == 40 and g.given == [("alex", "raw-fish", 10)]
+          and "10 from storage" in g.said[-1], (ok, g.ops, g.stored, g.given, g.said))
+    g = _FishActorGame(fish=10, stored=8)
+    ok = run(g, "@serf I need 20 fish")
+    check("fishing order: 'I need 20 fish' takes the 8 stored, then catches 3 fish for the rest",
+          ok and g.stored == 0 and [m["count"] for m in mines(g)] == [3] and g.inv.get("raw-fish") == 23
+          and "8 from storage, caught 15" in g.said[-1], (ok, g.ops, g.inv, g.said))
+    g = _FishActorGame(fish=10, stored=50)
+    ok = run(g, "@serf catch 10 fish")
+    check("fishing order: 'catch 10 fish' fishes even with raw fish in storage",
+          ok and [m["count"] for m in mines(g)] == [2] and g.stored == 50
+          and not any(x.get("op") == "fetch" for x in g.ops), (ok, g.ops))
+
+
+def test_marked_search_caps():
+    """The marked tool looks 128 tiles around the serf with no spot and 256 at most, and pick_marked 128 at most: each
+    zone call walks every building in its box in one tick (review of #13)."""
+    import asyncio
+    from jev.actor import Actor
+    from jev.steps import Runner
+
+    def tool(g, args):
+        async def run():
+            a = Actor(g, None, Path(_tempfile.mkdtemp()), "serf", think=False)
+            return await a._thinker_tools()["marked"](args)
+        return asyncio.run(run())
+    block = [("stone-furnace", 10.5, 20.5)]
+    out = tool(_ZoneGame(block, pos=(15, 25)), {})
+    check("marked search: with no spot, 128 tiles around the serf", "within 128 tiles of you" in out, out[:200])
+    out = tool(_ZoneGame(block), {"x": 11, "y": 21, "radius": 5000})
+    check("marked search: a radius past 256 is cut to 256", "within 256 tiles of" in out, out[:200])
+    g = _PickGame(block)
+    r = asyncio.run(Runner(g).run({"do": "pick_marked", "x": 11, "y": 21, "radius": 5000}))
+    check("pick_marked: a radius past 128 is cut to 128", "within 128 tiles of" in r.get("msg", ""), r)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
