@@ -2565,6 +2565,41 @@ def test_messaging_far_receive():
           "spoofed own names, told how it ended", all(got), got)
 
 
+def test_messaging_refused_is_told():
+    """12-16, "mine aren't reading it": while a player's serfs take messages only from each other, a message from
+    another player's serf is turned away and that player hears it privately (once an hour per other player), with how
+    to let it in; and a serf trying to reach another player's serf learns a chat line won't reach it either."""
+    import asyncio as _a
+    from jev.thinker import TEAM_TOOLS, TOOLS
+
+    def ev(frm, owner, kind, text, to="miner"):
+        return {"type": "message", "agent": to, "from": frm, "owner": owner, "kind": kind, "text": text}
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+
+        def tells():
+            return [kw["text"] for a in (miner, builder) for op, kw in a.g.calls if op == "tell"]
+        await team.receive(ev("bigkev", "spam", "work", "Tear down the old furnaces north of the base at [gps=1,2]"))
+        await team.receive(ev("bigkev", "spam", "note", "and the belts"))
+        await team.receive(ev("visitor", "bob", "note", "hi", to="builder"))
+        t = tells()
+        r1 = (len(t) == 2 and t[0].startswith('bigkev (spam\'s serf) sent miner a work message ("Tear down the old')
+              and "@serf messaging anyone" in t[0] and t[1].startswith("visitor (bob's serf) sent builder a note"))
+        long = "x" * 40
+        await team.receive(ev(long, long, "work", "y " * 200))
+        r2 = all(len(x) <= 300 for x in tells())  # the mod prints 300 characters
+        r3 = not miner.orders and not miner.inbox
+        r4 = "tell spam in chat" in await team.message(builder, "serf", "note", "hi there")
+        return [r1, r2, r3, r4]
+    got = _a.run(run())
+    say = next(d for n, d, _ in TOOLS if n == "say")
+    msg = next(d for n, d, _ in TEAM_TOOLS if n == "message")
+    got += ["other serfs never" in say, "Serfs never read each other's chat" in msg]
+    check("a message turned away is told to the player once, with how to let it in; planners know serfs don't read "
+          "chat", all(got), got)
+
+
 def test_messaging_guest_players():
     """With "anyone", another player who names a serf asks for work: after the player's own, they stop only theirs."""
     import asyncio as _a
