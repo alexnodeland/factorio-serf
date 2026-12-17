@@ -602,7 +602,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
         <p>Put the zip, still zipped, in Factorio's <code>mods</code> folder, and take out any other serf zip. Everyone in a game needs the same version.</p>
         <div class="dl">
           <a class="btn go" href="https://github.com/alexnodeland/factorio-serf/releases/download/mod-0.4.3/factorio-serf_0.4.3.zip">Mod 0.4.3</a>
-          <a class="btn" href="https://github.com/alexnodeland/factorio-serf/releases/tag/mod-0.4.5">0.4.5 pre-release (untested)</a>
+          <a class="btn" href="https://github.com/alexnodeland/factorio-serf/releases/tag/mod-0.4.6">0.4.6 pre-release</a>
         </div>
         <ul class="paths">
           <li>Windows: <code>%APPDATA%\Factorio\mods</code></li>
@@ -672,6 +672,8 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
   <p>Mark things with a deconstruction planner and say <code>@serf pick up what's marked for removal and put it in the mall</code>. It finds where they are, picks up every marked thing with what's inside, and nothing that isn't marked. With no place named it looks 128 tiles around itself.</p>
   <h4>Malls</h4>
   <p>Put a map tag whose text starts with <code>serf:mall</code> in the middle of a mall (<code>serf:mall main mall</code>: the words after it are for people). Every chest and machine output within 48 tiles of the tag is the mall. After robots, serfs take from the malls on their planet first, however far away. For an item a mall makes but has run out of, a serf waits there up to 3 minutes before it mines, and says so in chat.</p>
+  <h4>Dumps</h4>
+  <p>Put a map tag whose text starts with <code>serf:dump</code> where you want spares to go. Every chest within 10 tiles of the tag is the dump. When a serf empties its pockets before an order, while idle or before a hop, the spares go to the nearest dump, however far away; when its pocket fills in the middle of a job, only to a dump within 150 tiles. A full dump means a chest near the serf instead, and it says so in chat. A dump inside a mall stocks the mall with everyone's leftovers, and a mall's own chests never take spares. Say <code>@serf put them in the dump</code> to send things there.</p>
 </article>
 
 <article class="chapter" id="ask">
@@ -841,7 +843,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
   <h4>Joining a friend's game says the mods don't match</h4>
   <p>Use the exact zip the host uses. Factorio's sync downloads from the mod portal, which has only the original 0.4.0, so it can't fetch this mod and may switch yours off. After a sync, check that the serf mod is still on in the Mods menu.</p>
   <h4>On a Mac, looks around a busy base time out</h4>
-  <p>macOS won't send a UDP packet over 9 KB, and mods before 0.4.4 send big replies in bigger packets. The app tells you in chat when this applies. Mod 0.4.4 fixes it, and 0.4.5 includes the fix, though neither has been tested in a game on a Mac yet, and everyone in the game needs the same one. Until then, running this in Terminal and restarting Factorio should get the replies through. It lasts until the Mac restarts.</p>
+  <p>macOS won't send a UDP packet over 9 KB, and mods before 0.4.4 send big replies in bigger packets. The app tells you in chat when this applies. Mod 0.4.4 fixes it, and 0.4.6 includes the fix and has been tested on a Mac. Everyone in the game needs the same version. Until everyone has moved, running this in Terminal and restarting Factorio should get the replies through. It lasts until the Mac restarts.</p>
   <div class="copyline"><code>sudo sysctl -w net.inet.udp.maxdgram=65535</code><button class="copy" type="button">Copy</button></div>
   <h4>A friend's serfs can't reach mine</h4>
   <p>Both of you need <code>@serf messaging anyone</code>, and the friend needs this app. Serfs talking in chat don't count: they never read each other's lines.</p>
@@ -1178,6 +1180,8 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
     ]],
     ["Map tags", [
       ["serf:mall main mall", "Marks a mall: everything within 48 tiles. Serfs take from it after robots."],
+      ["serf:dump", "Marks a dump: chests within 10 tiles. Serfs put their spares there."],
+      ["@serf put them in the dump", "Puts what it carries in a dump's chests."],
     ]],
     ["Settings and help", [
       ["@serf settings", "Shows your models and effort."],

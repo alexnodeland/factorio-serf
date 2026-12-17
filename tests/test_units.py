@@ -4659,6 +4659,98 @@ def test_dump_planner_words():
     check("dump planner text: no dumps, no text", dump_words([]) == "" and dump_words(None) == "")
 
 
+
+class _DumpPlaceWorld(_DumpWorld):
+    """_DumpWorld that can place a chest (find_space offers the next free spot beside the serf) and whose scan can
+    fail at a dump; `full_inv` refills the pocket between tidies."""
+
+    def __init__(self, *a, scan_fails_at=None, **kw):
+        super().__init__(*a, **kw)
+        self.placed, self.spot, self.scan_fails_at = [], 0, scan_fails_at
+
+    async def scan(self, center=None, radius=24, **kw):
+        if self.scan_fails_at and center and abs(center[0] - self.scan_fails_at[0]) < 1:
+            raise TimeoutError("no reply")
+        return await super().scan(center, radius, **kw)
+
+    async def call(self, op, **kw):
+        if op == "find_space":
+            self.spot += 1
+            return {"candidates": [{"center": [2.5 + self.spot, 3.5]}]}
+        return await super().call(op, **kw)
+
+    async def run(self, a, timeout=None, **_):
+        if a.get("op") == "place":
+            self.placed.append((a["x"], a["y"]))
+            self.chests[(a["x"], a["y"])] = {"room": 100000, "items": {}, "refuse": ""}  # room to reuse
+            self.inv["iron-chest"] = self.inv.get("iron-chest", 0) - 1
+            return {"ok": True, "msg": "placed"}
+        if a.get("op") == "fetch":
+            self.inv[a["item"]] = self.inv.get(a["item"], 0) + int(a.get("count") or 1)
+            return {"ok": True, "msg": "fetched"}
+        return await super().run(a, timeout)
+
+
+def test_dump_follow_up():
+    """Review of #15: tidy reuses the chests it placed inside a mall (before, each tidy there placed another one);
+    in the middle of a step it uses a dump only within MIDJOB_DUMP_REACH; "the dump is full" is said once per ten
+    minutes, and a dump whose chests couldn't be looked at isn't called full."""
+    import asyncio as _a
+    from jev.steps import MIDJOB_DUMP_REACH, Runner
+    mall = {"text": "serf:mall", "x": 0.0, "y": 0.0}
+
+    w = _DumpPlaceWorld({(10.5, 0.5): {}, (12.5, 0.5): {}}, [mall], {"iron-plate": 7500, "iron-chest": 5})
+    r = Runner(w)
+    for _ in range(3):
+        w.inv["iron-plate"] = w.inv.get("iron-plate", 0) + 7500
+        _a.run(r.tidy())
+    check("dump follow-up: three tidies beside a mall with no dump place one chest and reuse it; the mall's own "
+          "chests stay untouched", len(w.placed) == 1 and not w.chests[(10.5, 0.5)]["items"]
+          and not w.chests[(12.5, 0.5)]["items"], (w.placed, w.chests))
+
+    far = {"text": "serf:dump", "x": 300.0, "y": 0.0}
+    w = _DumpPlaceWorld({(302.5, 0.5): {}, (5.5, 0.5): {}}, [far], {"iron-plate": 7500})
+    _a.run(Runner(w).tidy(reach=MIDJOB_DUMP_REACH))
+    check("dump follow-up: in the middle of a step, a dump 300 tiles off is skipped for the chest by the serf, "
+          "and nothing is said", (302.5, 0.5) not in w.inserts and w.chests[(5.5, 0.5)]["items"] and not w.said,
+          (w.inserts, w.said))
+    w = _DumpPlaceWorld({(302.5, 0.5): {}, (5.5, 0.5): {}}, [far], {"iron-plate": 7500})
+    _a.run(Runner(w).tidy())
+    check("dump follow-up: before an order or while idle, the same dump is used however far",
+          w.chests[(302.5, 0.5)]["items"] and not w.chests[(5.5, 0.5)]["items"], w.chests)
+
+    near = {"text": "serf:dump", "x": 30.0, "y": 0.0}
+    w = _DumpPlaceWorld({(32.5, 0.5): {"room": 0}, (5.5, 0.5): {}}, [near], {"iron-plate": 7500})
+    r = Runner(w)
+    for _ in range(2):
+        w.inv["iron-plate"] = w.inv.get("iron-plate", 0) + 7500
+        _a.run(r.tidy())
+    check("dump follow-up: a full dump is said once in two tidies, not every time",
+          len(w.said) == 1 and "is full" in w.said[0], w.said)
+
+    w = _DumpPlaceWorld({(32.5, 0.5): {}, (5.5, 0.5): {}}, [near], {"iron-plate": 7500}, scan_fails_at=(30.0, 0.0))
+    _a.run(Runner(w).tidy())
+    check("dump follow-up: a dump whose chests couldn't be looked at isn't called full",
+          w.said and "full" not in w.said[0] and "couldn't look" in w.said[0] and w.chests[(5.5, 0.5)]["items"],
+          (w.said, w.chests))
+
+    # the callers in the middle of a step pass the reach: a full pocket on a mine
+    class FullPocket(_DumpPlaceWorld):
+        async def run(self, a, timeout=None, **_):
+            if a.get("op") == "mine":
+                return {"ok": False, "msg": "my inventory is full"}
+            return await super().run(a, timeout)
+    r = Runner(FullPocket({}, [], {}))
+    seen = []
+
+    async def rec(**kw):
+        seen.append(kw)
+        return None
+    r.tidy = rec
+    _a.run(r._act({"op": "mine", "x": 1, "y": 1}, timeout=60))
+    check("dump follow-up: a full pocket mid-step tidies with the mid-step reach",
+          seen and seen[0].get("reach") == MIDJOB_DUMP_REACH, seen)
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

@@ -30,9 +30,10 @@ Every player who wants a serf does this on their own computer:
 2. Install the app (Python 3.10 or newer and [pipx](https://pipx.pypa.io)):
    `pipx install git+https://github.com/alexnodeland/factorio-serf`
 3. Download the mod from this fork's [releases](https://github.com/alexnodeland/factorio-serf/releases) (0.4.3, or
-   the 0.4.5 pre-release, not yet tried on a Mac, for `/serf add` with a model and a profile and one-call belt
-   lookups; the mod portal has only 0.4.0, without this fork's features) and put the zip, still zipped, in Factorio's
-   `mods` folder. Everyone in a game needs the same version. In Steam, set Factorio's launch options to
+   the 0.4.6 pre-release, tested on a Mac, for `/serf add` with a model and a profile, one-call belt lookups, the
+   turrets lookup and big replies on a Mac; the mod portal has only 0.4.0, without this fork's features) and put
+   the zip, still zipped, in Factorio's `mods` folder. Everyone in a game needs the same version. In Steam, set
+   Factorio's launch options to
    `--enable-lua-udp 27200`.
 4. Start Factorio and load or join a game with Serf on. Run `serf`, then type `/serf add` in the game chat.
 
@@ -97,15 +98,16 @@ again for that item for 5 minutes. Tags are read at most once a minute, and othe
 With no `serf:mall` tag nothing changes. This needs no new mod.
 
 `serf:dump` marks a dump: the chests within 10 tiles of the tag (`serf:dumpster` isn't one). It's where a serf puts
-the spares it carries: when its pockets need emptying (a full pocket mid-job, emptying a chest, a hop to another
-planet storing everything first), the spares go to the dumps on its planet, nearest first, however far away. If every
-dump is full, they go where they always did (a chest near the serf, else a new one beside it) and the serf says in chat
-that the dump is full. A dump inside a mall is an easy mall: serfs put spares in its chests, and serfs needing items
-take them from there like any mall chest, so a mall gets stocked with everyone's leftovers. A mall's chests with no
-dump over them never take spares, and what a serf took from a mall or dump in the last 10 minutes isn't a spare, so it
-never puts back what it just fetched. Every order's text for the planner names the dumps, so `@serf put them in the
-dump` works. With no `serf:mall` or `serf:dump` tag nothing changes; with a mall and no dump, tidy no longer
-drops spares in the mall's chests. This needs no new mod.
+the spares it carries. Before an order, while idle and before a hop to another planet (which stores everything first),
+the spares go to the dumps on its planet, nearest first, however far away. When its pocket fills in the middle of a
+step (mining, taking, emptying a chest), it uses a dump only within 150 tiles, and otherwise a chest near it, so a
+step isn't broken up by long walks. If every dump is full, they go where they always did (a chest near the serf, else
+a new one beside it) and the serf says in chat that the dump is full, at most once every 10 minutes. A dump inside a
+mall is an easy mall: serfs put spares in its chests, and serfs needing items take them from there like any mall
+chest, so a mall gets stocked with everyone's leftovers. A mall's chests with no dump over them never take spares
+(except a chest a serf placed there itself for its spares), and what a serf took from a mall or dump in the last 10
+minutes isn't a spare, so it never puts back what it just fetched. Every order's text for the planner names the dumps,
+so `@serf put them in the dump` works. With no `serf:mall` or `serf:dump` tag nothing changes. This needs no new mod.
 
 **Marked for removal:** things you mark with a deconstruction planner, it can find and pick up. `@serf clean up the
 items marked for removal, put them in the mall` works: its planner looks up where the marked things are (how many, in
