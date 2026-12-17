@@ -330,6 +330,11 @@ def mall_craft_plan(item: str, n: int, pocket: dict, mall: dict, recipes: dict) 
 
 
 TOOK_FOR = 600  # seconds: what a serf took from a mall or dump this recently isn't a spare for tidy (no loop)
+# A tidy in the middle of a step (a full pocket while mining, taking or emptying a chest) uses a dump only this close:
+# each trip frees 12-16 slots, and the step then goes on from where the serf is (review of #15). Before an order,
+# while idle and before a hop, dumps count at any distance.
+MIDJOB_DUMP_REACH = 150.0
+DUMP_FULL_SAY_EVERY = 600  # seconds between "the dump is full" lines in chat
 
 
 def _tidy_target(e) -> bool:
@@ -361,6 +366,8 @@ class Runner:
         self._mall_trip = None  # (where it was, the malls) after a mall trip that left items short
         self._mall_gave_up: dict = {}  # item -> when a wait at a mall for it ran out (time.monotonic)
         self._took: list = []  # (time.monotonic, surface, x, y, item, n): what takes and fetches took, from where
+        self._tidy_made: list = []  # (surface, x, y): chests tidy placed; tidy may reuse them inside a mall
+        self._dump_full_t = -1e18   # when "the dump is full" was last said (time.monotonic)
         self.mod_features: set | None = None  # what the mod's ping lists (None: not asked yet); the actor may set it
         self._features_t = -1e18  # when the ping last failed (asked again a minute later)
         self._belts_seen = None  # (time, surface, x, y, {item: {n, at, d}}): the last belt_search answer
@@ -435,7 +442,7 @@ class Runner:
             # room once and try again
             self._tidying = True
             try:
-                t = await self.tidy(low=12, want=16)
+                t = await self.tidy(low=12, want=16, reach=MIDJOB_DUMP_REACH)
             finally:
                 self._tidying = False
             if t and t.get("ok"):
@@ -513,23 +520,24 @@ class Runner:
                 out[item] = out.get(item, 0) + n
         return out
 
-    async def _dump_chests(self, dump: dict, tried: set) -> list:
+    async def _dump_chests(self, dump: dict, tried: set) -> list | None:
         """A dump's chests with room (containers and storage chests within DUMP_RADIUS of its tag), storage chests
-        first, then nearest the tag: [(x, y)]."""
+        first, then nearest the tag: [(x, y)]. None when the scan failed (that isn't a full dump)."""
         from .roletags import DUMP_RADIUS
         try:
             dx, dy = float(dump["x"]), float(dump["y"])
             sc = await self.g.scan(center=(dx, dy), radius=DUMP_RADIUS + 1)
         except Exception as e:  # noqa: BLE001
             log.info("dump scan failed: %r", e)
-            return []
+            return None
         ents = [e for e in (sc.get("ents") if isinstance(sc, dict) else None) or [] if isinstance(e, dict)
                 and _tidy_target(e) and math.hypot(e["x"] - dx, e["y"] - dy) <= DUMP_RADIUS + 1
                 and (e["x"], e["y"]) not in tried]
         ents.sort(key=lambda e: (e.get("t") == "container", (e["x"] - dx) ** 2 + (e["y"] - dy) ** 2))
         return [(e["x"], e["y"]) for e in ents]
 
-    async def tidy(self, low: int = 10, want: int = 20, everything: bool = False) -> dict | None:
+    async def tidy(self, low: int = 10, want: int = 20, everything: bool = False,
+                   reach: float | None = None) -> dict | None:
         """Pockets nearly full (fewer than `low` free slots): drop raw resources and the surplus of plates and
         intermediates into chests until `want` slots are free; `everything` (a hop) drops every item. Fetching takes
         from chests, so nothing is lost. A full inventory quietly breaks mining, taking and hand-crafting: five of
@@ -537,7 +545,10 @@ class Runner:
         Where to: the dumps (serf:dump map tags) first, nearest first, at any distance; with no dump, or every dump
         full (said in chat), chests near the serf, else new ones beside it. A mall's chests never take spares unless
         a dump is over them (an "easy mall"), and what was taken from a mall or dump in the last TOOK_FOR seconds
-        isn't a spare (no fetch-then-dump loop). With no dump or mall tag, it's as it always was."""
+        isn't a spare (no fetch-then-dump loop). With no dump or mall tag, it's as it always was.
+        `reach`: use only dumps this close (a tidy in the middle of a step: MIDJOB_DUMP_REACH). Chests tidy placed
+        itself may take spares inside a mall (else each tidy there placed another chest). "The dump is full" is said
+        at most every DUMP_FULL_SAY_EVERY seconds."""
         free = await self.free_slots()
         if free is None or (free >= low and not everything):
             return None
@@ -565,11 +576,17 @@ class Runner:
         def in_dump(px, py):
             return any(math.hypot(px - d["x"], py - d["y"]) <= DUMP_RADIUS + 1 for d in dumps)
 
-        def mall_only(e):  # a mall's chest with no dump over it: never a tidy target (it's for fetching)
-            return any(math.hypot(e["x"] - m["x"], e["y"] - m["y"]) <= MALL_RADIUS + 1 for m in malls) \
-                and not in_dump(e["x"], e["y"])
+        def made_here(px, py):  # a chest tidy placed itself (where it is, within half a tile)
+            return any(s_ == surface and abs(px - mx) <= 0.6 and abs(py - my) <= 0.6 for s_, mx, my in self._tidy_made)
 
-        pending = list(dumps)  # dumps not looked at yet, nearest first
+        def mall_only(e):  # a mall's chest with no dump over it: never a tidy target (it's for fetching), unless tidy
+            # placed it itself
+            return any(math.hypot(e["x"] - m["x"], e["y"] - m["y"]) <= MALL_RADIUS + 1 for m in malls) \
+                and not in_dump(e["x"], e["y"]) and not made_here(e["x"], e["y"])
+
+        # dumps not looked at yet, nearest first; in the middle of a step, only those within `reach`
+        pending = [d for d in dumps if reach is None or float(d.get("d") or 0) <= reach]
+        near_dumps = list(pending)
         tried: set = set()     # chests already used up (full)
         targets: list = []     # [(x, y, timeout, which dump or None)]
         local = False          # whether the chests near the serf have been looked at (no dump, or every dump full)
@@ -577,24 +594,36 @@ class Runner:
         unreached = ""         # why a dump chest refused for a reason other than being full (no path...)
 
         async def refill():
-            nonlocal local, said_full
+            nonlocal local, said_full, unreached
             while not targets and pending:
                 d = pending.pop(0)
                 walk = 240 + float(d.get("d") or 0) / 4  # the insert walks there first
-                targets.extend((cx, cy, walk, id(d)) for cx, cy in await self._dump_chests(d, tried))
+                chests = await self._dump_chests(d, tried)
+                if chests is None:  # the look failed: not a full dump
+                    unreached = unreached or "couldn't look at its chests"
+                    continue
+                targets.extend((cx, cy, walk, id(d)) for cx, cy in chests)
             if targets or local:
                 return
             local = True
-            if dumps and not said_full:
+            if near_dumps and not said_full:
                 said_full = True
-                gps = " ".join(f"[gps={_gps(d['x'])},{_gps(d['y'])}]" for d in dumps[:4])
-                why = (f"Couldn't put spares in the dump {gps} ({unreached[:100]}), and the rest is full"
-                       if unreached else
-                       "The dump " + gps + " is full" if len(dumps) == 1 else "Every dump is full (" + gps + ")")
-                try:
-                    await self.g.say(why + ": putting spares in a chest here instead.")
-                except Exception as e:  # noqa: BLE001
-                    log.info("tidy: say failed: %r", e)
+                now = time.monotonic()
+                if now - self._dump_full_t >= DUMP_FULL_SAY_EVERY:
+                    self._dump_full_t = now
+                    gps = " ".join(f"[gps={_gps(d['x'])},{_gps(d['y'])}]" for d in near_dumps[:4])
+                    if unreached:
+                        why = f"Couldn't put spares in the dump {gps} ({unreached[:100]})"
+                        if len(near_dumps) > 1:
+                            why += ", and the rest is full"
+                    elif len(near_dumps) == 1:
+                        why = f"The dump {gps} is full"
+                    else:
+                        why = f"Every dump is full ({gps})"
+                    try:
+                        await self.g.say(why + ": putting spares in a chest here instead.")
+                    except Exception as e:  # noqa: BLE001
+                        log.info("tidy: say failed: %r", e)
             # chests nearby with room first (a full pocket can't even craft a new chest); then new chests beside it.
             # Storage chests before plain ones: robots take from those (30 Oct: a hop left 2,801 items in iron
             # chests, and the robot requests after it couldn't use them). A storage chest set to another item
@@ -627,6 +656,7 @@ class Runner:
                         can_make = False
                         break
                     made += 1
+                    self._tidy_made = self._tidy_made[-199:] + [(surface, float(spot[0]), float(spot[1]))]
                     targets.append((spot[0], spot[1], 240, None))
                 have = (await self.refresh_inventory()).get(item, 0)
                 n = min(n, have)  # crafting a chest may have used some (iron plates)
@@ -1627,7 +1657,7 @@ class Runner:
     async def _do_empty_chest(self, s):
         """Make room in a full chest: take part of it, enough that it doesn't fill again within minutes (100 of each
         item was gone in 3 minutes in x-sweep), without filling the pocket with junk like stone."""
-        await self.tidy(low=8, want=12)  # 400 plates is 4 slots: a full pocket can't take any (489 failed fixes)
+        await self.tidy(low=8, want=12, reach=MIDJOB_DUMP_REACH)  # 400 plates is 4 slots: a full pocket can't take any (489 failed fixes)
         return await self._do_take({"x": s["x"], "y": s["y"], "count": int(s.get("count", 400))})
 
     async def _do_refuel(self, s):
@@ -2139,8 +2169,8 @@ class Runner:
 
     async def _do_hop(self, s):
         """To another planet's spawn (the mod's hop: a teammate's stand-in for a rocket ride). Only empty-handed:
-        everything it carries goes into chests here first (nearby ones with room, else new ones beside it); armor,
-        guns and ammo go along."""
+        everything it carries goes into chests first (tidy: the dumps, at any distance, else chests nearby with room,
+        else new ones beside it); armor, guns and ammo go along."""
         planet = str(s.get("planet") or s.get("to") or "").lower()
         me = await self.g.me()
         if me.get("surface") == planet:
@@ -2947,7 +2977,7 @@ class Runner:
                 for e in mine:
                     r = await self._act({"op": "mine", "x": e["x"], "y": e["y"], "name": e["n"]}, timeout=60)
                     if not r.get("ok") and "inventory full" in str(r.get("msg")):
-                        await self.tidy(low=4, want=12)
+                        await self.tidy(low=4, want=12, reach=MIDJOB_DUMP_REACH)
                         r = await self._act({"op": "mine", "x": e["x"], "y": e["y"], "name": e["n"]}, timeout=60)
                         if not r.get("ok"):
                             break  # pockets stay full: route around what's left

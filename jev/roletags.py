@@ -266,4 +266,5 @@ def dump_words(dumps: list[dict], malls: list[dict] | None = None) -> str:
             + "\nWhen an order says \"put them in the dump\" (or to drop, store or get rid of what you carry), put "
             f"them in a dump's chests: insert steps into chests within {DUMP_RADIUS} tiles of its tag (look there for "
             "the chests), the nearest dump first. When pockets fill up mid-job, the actor already puts the spares in "
-            "the nearest dump with room, at any distance: don't plan trips to the dump just to make room.")
+            "the nearest dump with room (within 150 tiles in the middle of a step, at any distance otherwise): don't plan "
+            "trips to the dump just to make room.")
