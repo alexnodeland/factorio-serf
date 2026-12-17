@@ -1167,7 +1167,7 @@ script.on_event("factorio-serf-teach", function(e) teach(game.get_player(e.playe
 script.on_event("factorio-serf-tasks", function(e) panel.toggle_tasks(game.get_player(e.player_index)) end)
 script.on_event(defines.events.on_gui_click, panel.on_click)
 
-commands.add_command("serf", "Bring in an AI helper: /serf add [name], /serf remove [name], /serf learn [name], /serf list", function(cmd)
+commands.add_command("serf", "Bring in an AI helper: /serf add [name], /serf remove [name], /serf learn [name], /serf list, /serf help", function(cmd)
   local p = cmd.player_index and game.get_player(cmd.player_index)
   if not p then return end
   local words = {}
@@ -1244,12 +1244,14 @@ commands.add_command("serf", "Bring in an AI helper: /serf add [name], /serf rem
     table.sort(lines)
     p.print(#lines > 0 and ("[serf] In this world:\n" .. table.concat(lines, "\n")) or "[serf] No serfs in this world yet.")
   else
-    p.print("[serf] /serf add [name]: bring in a helper (runs on your computer with your Claude login).\n"
+    p.print("[serf] /serf add [name]: bring in a helper, or one more (runs on your computer with your Claude login).\n"
+      .. "  Named builder, miner, defender or ops, it takes that role. A name stays: to rename one, remove it and add it again.\n"
       .. "  /serf leave [name]: it leaves the game, keeping its items.  /serf join [name]: it comes back next to you.\n"
       .. "  /serf learn [name]: teach it the blueprint or book you're holding (or click Teach serf in the toolbar).\n"
       .. "  /serf remove [name]: send yours away (you get its items).  /serf list: who's here.\n"
-      .. "  /serf tasks (or Ctrl+Shift+J): what your serf is doing, its plan's steps and its queue.\n"
-      .. "  Talk to it in chat: @serf build more iron smelting")
+      .. "  /serf tasks (or Ctrl+Shift+J): what your serfs are doing, their plans' steps and their queues.\n"
+      .. "  Talk to them in chat: @serf build more iron smelting; @<name> for one of them, @all for all.\n"
+      .. "  @serf help: everything else you can say (profiles, cancelling an order, messaging between serfs, settings).")
   end
 end)
 

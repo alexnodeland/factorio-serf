@@ -1,4 +1,9 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.3
+Date: 2026-12-16
+  Changes:
+    - /serf help covers naming serfs (a name stays: remove and add to rename), roles by name, several serfs in chat (@name, @all), and points to @serf help in chat for everything else.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.2
 Date: 2026-12-16
   Features:

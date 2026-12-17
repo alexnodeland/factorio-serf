@@ -283,8 +283,7 @@ class Team:
         else:
             talk = f"{you or 'you'}: @{g.name} for me, @serf for whichever of us is free, @all for all of us"
             leave = f"/serf leave {g.name} sends me away, /serf join {g.name} brings me back"
-        await g.say(f"{g.name} here, {who} ({a.settings_words()}). {talk}; {leave}. A line starting with ! is a note "
-                    "for the developers.")
+        await g.say(f"{g.name} here, {who} ({a.settings_words()}). {talk}; {leave}. @serf help lists the rest.")
         if self.note:  # live testing: what changed since the last restart
             await g.say(f"[update] {self.note}")
         print(f"{g.name} is in the game. Logs: {self.state / g.name}. Ctrl-C to stop.", flush=True)

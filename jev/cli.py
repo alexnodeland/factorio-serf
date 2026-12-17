@@ -77,7 +77,7 @@ async def play(a) -> None:
     who = f"{g.you}'s serf" if g.you else "a serf"
     talk = f"{g.you}: talk to me with @serf" if g.you else f"talk to me with @{g.name}"
     await g.say(f"{g.name} here, {who} ({actor.settings_words()}). {talk}; /serf leave sends me away, /serf join "
-                f"brings me back. A line starting with ! is a note for the developers.")
+                f"brings me back. @serf help lists the rest.")
     if a.note:  # live testing: what changed since the last restart
         await g.say(f"[update] {a.note}")
     print(f"{g.name} is in the game. Logs: {state}. Ctrl-C to stop.", flush=True)
