@@ -3,6 +3,7 @@ Version: 0.4.5
 Date: 2026-12-17
   Changes:
     - /serf add [name] [model] [profile]: the words after the name (a model like sonnet, a profile like builder, in either order) go to the serf app, which starts the serf on that model with that profile. A word with characters a profile name can't have, or more than two words after the name, is refused with a line saying why.
+    - A serf finds out in one look which items ride belts within 128 tiles, and where the nearest belt with each is, instead of walking a ring of spots looking for one (a new read-only belt_search request for the serf app; ping lists it).
 ---------------------------------------------------------------------------------------------------
 Version: 0.4.4
 Date: 2026-12-16

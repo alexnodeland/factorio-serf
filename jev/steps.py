@@ -39,6 +39,15 @@ GRAB_SECS = 120       # per item needed, across every grab call for it
 GRAB_RING = GRAB_REACH - 64 - 0.5   # ring of search centres around the serf (the mod searches 64 around each)
 GRAB_RING_N = 16
 GRAB_IDLE = 20        # the belt it was grabbing from is empty right now: how long to wait for more on it
+# Stage 7 (#896): the ring above cost 17 grab calls for every ingredient with no belt carrying it (255 for one
+# inserter). A mod whose ping lists "belt_search" answers in one call which items ride belts within 128 tiles; the
+# Runner asks it once, remembers the answer for BELT_LOOK_SECS (for every item, while the serf stays within
+# BELT_LOOK_MOVE tiles of where it asked), and grabs only where a belt carries the item. On an older mod the ring is
+# kept for the item actually wanted, an ingredient is looked for around the serf only, and "no belt carries X here"
+# is remembered for BELT_LOOK_SECS too.
+BELT_LOOK_SECS = 60
+BELT_LOOK_MOVE = 32
+BELT_LOOK_RADIUS = GRAB_RING + 64     # 127.5: what a grab centre's 64-tile circle can reach (see above)
 
 
 # Upgrade families, lowest tier first. Upgrading into a belt tier upgrades the matching undergrounds and splitters too.
@@ -328,6 +337,10 @@ class Runner:
         self.roletags = RoleTags()  # serf:mall tags (read at most once a minute): where getting items looks first
         self._mall_trip = None  # (where it was, the malls) after a mall trip that left items short
         self._mall_gave_up: dict = {}  # item -> when a wait at a mall for it ran out (time.monotonic)
+        self.mod_features: set | None = None  # what the mod's ping lists (None: not asked yet); the actor may set it
+        self._features_t = -1e18  # when the ping last failed (asked again a minute later)
+        self._belts_seen = None  # (time, surface, x, y, {item: {n, at, d}}): the last belt_search answer
+        self._no_belt: dict = {}  # (surface, item) -> (time, x, y, far): an older mod's grab found no belt carrying it
 
     async def can_mine(self, item: str) -> bool:
         """Whether a raw item can be mined near the serf. Wood needs trees that drop it: on Vulcanus the only trees
@@ -970,10 +983,75 @@ class Runner:
         self.log_fn({"t": t0, "kind": "stock", "need": short, "fails": fails, "secs": round(time.time() - t0, 1)})
         return fails
 
-    async def grab_belts(self, item: str, count: int) -> dict:
+    async def features(self) -> set:
+        """What the game's serf mod says it can do (its ping's features), asked once; a failed ping is asked again
+        a minute later and counts as none meanwhile."""
+        if self.mod_features is None and time.monotonic() - self._features_t >= 60:
+            try:
+                pong = await self.g.call("ping")
+                self.mod_features = {str(f) for f in (pong or {}).get("features") or [] if isinstance(f, str)}
+            except Exception as e:  # noqa: BLE001
+                log.info("ping failed (%r): no mod features assumed for now", e)
+                self._features_t = time.monotonic()
+        return self.mod_features or set()
+
+    async def belts_near(self, sx: float, sy: float, items: list | None = None) -> dict | None:
+        """Which items ride belts within BELT_LOOK_RADIUS of sx,sy: {item: {"n", "at": [x, y] of the nearest belt
+        carrying it, "d"}}, from the mod's belt_search. One answer for every item is remembered for BELT_LOOK_SECS
+        while the serf stays near where it asked; `items` asks afresh for just those (and updates the remembered
+        answer). None on a mod without belt_search (the caller searches with grab instead)."""
+        if "belt_search" not in await self.features():
+            return None
+        surf, now = getattr(self.g, "surface", None), time.monotonic()
+        seen = self._belts_seen
+        if not items and seen and seen[1] == surf and now - seen[0] < BELT_LOOK_SECS \
+                and math.hypot(seen[2] - sx, seen[3] - sy) <= BELT_LOOK_MOVE:
+            return seen[4]
+        try:
+            kw = {"items": list(items)} if items else {}
+            ans = await self.g.call("belt_search", agent=getattr(self.g, "name", None), x=sx, y=sy,
+                                    radius=BELT_LOOK_RADIUS, **kw)
+        except Exception as e:  # noqa: BLE001
+            if "unknown op" in str(e):  # an older mod after all (its ping said otherwise): don't ask it again
+                self.mod_features = set(self.mod_features or ()) - {"belt_search"}
+            log.warning("belt_search failed: %r", e)
+            return None
+        found = {}
+        for name, e in ((ans or {}).get("items") or {}).items():
+            try:
+                at = [float(e["at"][0]), float(e["at"][1])]
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+            if math.hypot(at[0] - sx, at[1] - sy) <= BELT_LOOK_RADIUS:
+                found[str(name)] = {"n": e.get("n"), "at": at, "d": e.get("d")}
+        if items:
+            if seen and seen[1] == surf and math.hypot(seen[2] - sx, seen[3] - sy) <= BELT_LOOK_MOVE:
+                for name in items:
+                    seen[4].pop(name, None)
+                seen[4].update(found)
+            return found
+        self._belts_seen = (now, surf, sx, sy, found)
+        return found
+
+    def _forget_belt(self, item: str) -> None:
+        if self._belts_seen:
+            self._belts_seen[4].pop(item, None)
+
+    @staticmethod
+    def _toward(sx: float, sy: float, at: list) -> tuple:
+        """Where to grab around for a belt at `at`: on the way to it, no farther than GRAB_RING from the serf and
+        within 64 tiles of the belt, so the grab's 64-tile circle reaches it and nothing past GRAB_REACH."""
+        dx, dy = at[0] - sx, at[1] - sy
+        d = math.hypot(dx, dy)
+        k = min(GRAB_RING, max(0.0, d - 63.5)) / d if d > 0 else 0.0
+        return round(sx + dx * k, 1), round(sy + dy * k, 1)
+
+    async def grab_belts(self, item: str, count: int, far: bool = True) -> dict:
         """Hand-grab item off belts until the pocket holds `count`: any belt carrying it up to GRAB_REACH tiles from
         where the serf stands now, for up to GRAB_SECS in all. Only the mod's grab op: it takes items and never
-        changes a belt. ok when it got any (as the op itself reports a partial grab), with what it got in `got`."""
+        changes a belt. ok when it got any (as the op itself reports a partial grab), with what it got in `got`.
+        Where belts carry it comes from one belt_search when the mod has it; on an older mod from grab calls around
+        the serf and, when `far` (the item actually wanted, not an ingredient of it), a ring of points around it."""
         t0 = time.monotonic()
         deadline = t0 + GRAB_SECS
         try:
@@ -984,16 +1062,28 @@ class Runner:
             log.warning("grab: position read failed: %r", e)
             return await self._act({"op": "grab", "item": item, "count": max(1, count - (self.inventory or {}).get(
                 item, 0))}, timeout=120)
-        centres = [(sx, sy)] + [(round(sx + GRAB_RING * math.cos(2 * math.pi * k / GRAB_RING_N), 1),
-                                 round(sy + GRAB_RING * math.sin(2 * math.pi * k / GRAB_RING_N), 1))
-                                for k in range(GRAB_RING_N)]
         have0 = (self.inventory or {}).get(item, 0)
         have = have0
         if have >= count:
             return {"ok": True, "msg": f"have {have} {item}", "got": 0}
+        none = {"ok": False, "msg": f"no belt within {GRAB_REACH} tiles carries {item}"}
+        surf = getattr(self.g, "surface", None)
+        seen = await self.belts_near(sx, sy)
+        if seen is not None:  # the mod said where belts carry it: grab only there
+            if item not in seen:
+                return none
+            centres = [self._toward(sx, sy, seen[item]["at"])]
+        else:
+            nb = self._no_belt.get((surf, item))
+            if nb and time.monotonic() - nb[0] < BELT_LOOK_SECS and math.hypot(nb[1] - sx, nb[2] - sy) <= \
+                    BELT_LOOK_MOVE and (nb[3] or not far):
+                return none  # an older mod's grab found none here a moment ago
+            centres = [(sx, sy)] + ([(round(sx + GRAB_RING * math.cos(2 * math.pi * k / GRAB_RING_N), 1),
+                                      round(sy + GRAB_RING * math.sin(2 * math.pi * k / GRAB_RING_N), 1))
+                                     for k in range(GRAB_RING_N)] if far else [])
         last = None   # the centre whose belt it is grabbing from
         idle = None   # since when that belt has had nothing on it
-        r = {"ok": False, "msg": f"no belt within {GRAB_REACH} tiles carries {item}"}
+        r = none
         swept = False  # looked around the other centres after that belt ran dry
         while have < count and time.monotonic() < deadline:
             # once a belt is giving, stay with it; when it has been empty a while, look around the other centres once
@@ -1002,7 +1092,12 @@ class Runner:
             elif idle is None or time.monotonic() - idle < GRAB_IDLE:
                 order = [last]
             else:
-                order, swept = [c for c in centres if c != last], True
+                swept = True
+                if seen is None:
+                    order = [c for c in centres if c != last]
+                else:  # ask the mod again for the nearest belt that carries it now
+                    fresh = await self.belts_near(sx, sy, [item])
+                    order = [self._toward(sx, sy, fresh[item]["at"])] if fresh and item in fresh else []
             g = None
             for c in order:
                 g = await self._act({"op": "grab", "item": item, "count": count - have, "x": c[0], "y": c[1]},
@@ -1023,9 +1118,15 @@ class Runner:
             await asyncio.sleep(max(0.0, min(2.0, deadline - time.monotonic())))
         got = have - have0
         if got > 0:
+            self._no_belt.pop((surf, item), None)
             return {"ok": True, "msg": f"grabbed {got} {item} off belts" + (
                 f" (wanted {count - have0})" if have < count else "") + f" in {time.monotonic() - t0:.0f}s",
                 "got": got}
+        if r is none and last is None:  # nothing carries it where it looked: don't look again for a while
+            if seen is None:
+                self._no_belt[(surf, item)] = (time.monotonic(), sx, sy, far)
+            else:
+                self._forget_belt(item)
         return r
 
     async def ensure(self, item: str, count: int, depth: int = 0, grab: bool = True, wanted: tuple = ()) -> dict:
@@ -1050,7 +1151,7 @@ class Runner:
             return await self._mall_wait_done(mine_chain, r)
         inv = await self.refresh_inventory()
         short = count - inv.get(item, 0)
-        g = await self.grab_belts(item, count)
+        g = await self.grab_belts(item, count, far=depth == 0)  # (an older mod: the ring for the item wanted only)
         if g.get("ok") and (await self.refresh_inventory()).get(item, 0) >= count:
             return g
         rec = (self.recipes or {}).get(item)
@@ -1065,7 +1166,7 @@ class Runner:
                     break  # a wait at the mall brought it (or what it's for)
                 need = int(n) * runs
                 if inv.get(ing, 0) < need:
-                    gi = await self.grab_belts(ing, need)
+                    gi = await self.grab_belts(ing, need, far=False)
                     if not gi.get("ok"):
                         fi = await self._act({"op": "fetch", "item": ing, "count": need}, timeout=300)
                         if not fi.get("ok") and ing in MINEABLE:

@@ -16,7 +16,8 @@ log = logging.getLogger("jev.game")
 # (live test on Vulcanus: "what's in storage" listed Nauvis's chests, so a prefetch went after drills Vulcanus didn't
 # have)
 SURFACE_OPS = {"query", "audit", "alerts", "vitals", "ghosts", "blockers", "diagnose", "copy", "paste", "order",
-               "network", "find_space", "zone", "sources", "check", "belt_items", "progress", "calc", "tags"}
+               "network", "find_space", "zone", "sources", "check", "belt_items", "progress", "calc", "tags",
+               "belt_search"}
 
 
 GPS = re.compile(r"\[gps=\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]")  # [gps=x,y]: no planet named
@@ -27,7 +28,7 @@ GPS = re.compile(r"\[gps=\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]")  # [gps=x,y]: no 
 LOOKUPS = frozenset({"ping", "list", "observe", "ghosts", "blockers", "alerts", "vitals", "blueprint_info", "network",
                      "calc", "find_space", "sources", "check", "self", "nearby", "power_check", "map", "find", "stored",
                      "trace", "pipes", "world", "recipes", "techs", "production", "query", "scan", "inspect",
-                     "belt_items", "progress", "marks"})
+                     "belt_items", "progress", "marks", "belt_search"})
 
 
 def serf_name(asked: str | None, player: str, taken: set[str]) -> str:

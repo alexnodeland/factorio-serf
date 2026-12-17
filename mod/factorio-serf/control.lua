@@ -140,7 +140,7 @@ end
 
 API.ping = function()
   return { pong = game.tick, version = script.active_mods["factorio-serf"], seed = game.surfaces.nauvis.map_gen_settings.seed,
-    features = { "message", "small_packets" } }
+    features = { "message", "small_packets", "belt_search" } }
 end
 
 -- A line from the serf app to one player (e.g. "that name is taken"). Over UDP: only to the app's own player.
@@ -920,6 +920,68 @@ API.belt_items = function(req)
     out[i] = { n = n, items = what }
   end
   return { tiles = out }
+end
+
+-- Which items ride belts near a point, in one call: for each item, how many are on those belts and where the nearest
+-- belt carrying it is (req.x, req.y, default the agent's position; req.radius, at most 128; req.items, optional
+-- filter). The app asks this once instead of trying grab around a ring for every ingredient. Read-only.
+local BELT_SEARCH_MAX = 128
+local BELT_TYPES = { "transport-belt", "underground-belt", "splitter" }
+local function coord(v)
+  local n = tonumber(v)
+  if not n or n ~= n or math.abs(n) > 1000000 then return nil end
+  return n
+end
+API.belt_search = function(req)
+  local s = surface_for(req)
+  local a = type(req.agent) == "string" and storage.agents[req.agent] or nil
+  local center
+  if req.x ~= nil or req.y ~= nil then
+    local x, y = coord(req.x), coord(req.y)
+    if not (x and y) then error("belt_search needs numbers x and y within the map", 0) end
+    center = { x = x, y = y }
+  elseif a and agents.alive(a) then
+    center = a.char.position
+  else
+    error("belt_search needs x, y or a live agent", 0)
+  end
+  local radius = tonumber(req.radius)
+  if not radius or radius ~= radius or radius <= 0 or radius > BELT_SEARCH_MAX then radius = BELT_SEARCH_MAX end
+  local want
+  if type(req.items) == "string" then req.items = { req.items } end
+  if type(req.items) == "table" then
+    for _, n in pairs(req.items) do
+      if type(n) == "string" then want = want or {}; want[n] = true end
+    end
+  end
+  local filter = { type = BELT_TYPES, position = center, radius = radius }
+  if a and agents.alive(a) then filter.force = a.char.force end
+  local out = {}
+  for _, b in pairs(s.find_entities_filtered(filter)) do
+    local here = {}
+    local okM, lines = pcall(function() return b.get_max_transport_line_index() end)
+    for li = 1, (okM and lines or 2) do
+      local okL, line = pcall(b.get_transport_line, li)
+      if okL and line then
+        for _, c in pairs(line.get_contents()) do
+          if not want or want[c.name] then here[c.name] = (here[c.name] or 0) + c.count end
+        end
+      end
+    end
+    if next(here) then
+      local d = util.dist(b.position, center)
+      for name, n in pairs(here) do
+        local e = out[name]
+        if not e then
+          out[name] = { n = n, at = util.xy(b.position), d = math.floor(d * 10 + 0.5) / 10 }
+        else
+          e.n = e.n + n
+          if d < e.d then e.at, e.d = util.xy(b.position), math.floor(d * 10 + 0.5) / 10 end
+        end
+      end
+    end
+  end
+  return { items = out, center = util.xy(center), radius = radius }
 end
 
 API.progress = function(req)

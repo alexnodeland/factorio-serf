@@ -3954,6 +3954,124 @@ def test_grab_reach():
           set(allops) == {"grab"}, allops)
 
 
+class _LookWorld(_BeltWorld):
+    """_BeltWorld with a mod whose ping lists `features`; with "belt_search" it answers that op like the mod (items on
+    belts within radius of x,y: count, nearest belt, distance), otherwise it refuses it as an unknown op."""
+    def __init__(self, clock, belts, features=("message", "belt_search")):
+        super().__init__(clock, belts)
+        self.features, self.calls = list(features), []
+
+    async def call(self, op, **kw):
+        self.calls.append((op, kw))
+        if op == "ping":
+            return {"version": "0.4.3", "features": self.features}
+        if op != "belt_search":
+            return {}
+        if "belt_search" not in self.features:
+            raise RuntimeError("control.lua: unknown op belt_search")
+        cx, cy, r = float(kw["x"]), float(kw["y"]), min(float(kw.get("radius") or 128), 128.0)
+        out = {}
+        for b in self.belts:
+            d = math.hypot(b["x"] - cx, b["y"] - cy)
+            if int(b["stock"]) < 1 or d > r or (kw.get("items") and b["item"] not in kw["items"]):
+                continue
+            e = out.setdefault(b["item"], {"n": 0, "at": [b["x"], b["y"]], "d": d})
+            e["n"] += int(b["stock"])
+            if d < e["d"]:
+                e["at"], e["d"] = [b["x"], b["y"]], d
+        return {"items": out}
+
+
+def test_belt_search():
+    """Stage 7 (#896): with a mod whose ping lists belt_search, one lookup (remembered about a minute, for every item)
+    says where belts carry what, and the serf grabs only there; with no belt carrying an item it sends no grab at all.
+    On an older mod the ring of grab calls is kept for the item wanted, an ingredient is looked for around the serf
+    only, and "no belt carries it here" is remembered for a minute."""
+    import asyncio as _a
+    import time as _t
+    from jev import steps as st
+
+    def run(world, fn):
+        clock = world.clock
+        real = (_t.time, _t.monotonic, _a.sleep)
+
+        async def sleep(d, result=None):
+            clock[0] += float(d)
+            await real[2](0)
+        _t.time = _t.monotonic = lambda: clock[0]
+        _a.sleep = sleep
+        try:
+            rn = st.Runner(world)
+            return _a.run(fn(rn)), rn
+        finally:
+            _t.time, _t.monotonic, _a.sleep = real
+
+    def looks(w):
+        return sum(1 for op, _ in w.calls if op == "belt_search")
+
+    async def three(rn):
+        return [await rn.grab_belts(i, 5) for i in ("iron-plate", "copper-plate", "iron-gear-wheel")]
+    w = _LookWorld([5000.0], [])
+    rs, _ = run(w, three)
+    check("belt search: three items with no belt carrying them: one lookup, no grab call at all",
+          looks(w) == 1 and not w.grabs and all(not r.get("ok") and "128" in r["msg"] for r in rs), (w.calls, w.grabs))
+
+    w = _LookWorld([5000.0], [{"x": 100.5, "y": 0.5, "item": "iron-plate", "stock": 60},
+                              {"x": 30.5, "y": 0.5, "item": "copper-plate", "stock": 60}])
+    (r, rn) = run(w, lambda rn: rn.grab_belts("iron-plate", 50))
+    c = w.grabs[0] if w.grabs else (0, 0)
+    check("belt search: a belt 100 tiles off is reached with one lookup and one grab, around a point no more than "
+          "63.5 tiles out that the belt is within 64 of", r.get("ok") and w.inv.get("iron-plate") == 50
+          and looks(w) == 1 and len(w.grabs) == 1 and math.hypot(*c) <= st.GRAB_RING + 0.1
+          and math.hypot(100.5 - c[0], 0.5 - c[1]) <= 64, (r, w.grabs, w.calls))
+
+    w = _LookWorld([5000.0], [{"x": 200.5, "y": 0.5, "item": "iron-plate", "stock": 60},
+                              {"x": 128.2, "y": 0.5, "item": "iron-plate", "stock": 60}])
+    r, _ = run(w, lambda rn: rn.grab_belts("iron-plate", 50))
+    check("belt search: belts past 127.5 tiles are left alone (asked within 127.5, no grab sent)",
+          not r.get("ok") and not w.grabs and not w.inv
+          and all(kw.get("radius") == st.BELT_LOOK_RADIUS for op, kw in w.calls if op == "belt_search"), (r, w.calls))
+
+    w = _LookWorld([5000.0], [])
+
+    async def later(rn):
+        await rn.grab_belts("iron-plate", 5)
+        w.clock[0] += st.BELT_LOOK_SECS + 1
+        await rn.grab_belts("iron-plate", 5)
+    run(w, later)
+    check("belt search: the lookup is asked again once a minute has passed", looks(w) == 2, w.calls)
+
+    # an older mod: no belt_search, so grab calls; the wanted item gets the ring, an ingredient only the serf's spot
+    w = _LookWorld([5000.0], [], features=("message",))
+
+    async def old(rn):
+        await rn.grab_belts("inserter", 1)
+        await rn.grab_belts("inserter", 1)
+        await rn.grab_belts("iron-plate", 2, far=False)
+        await rn.grab_belts("iron-plate", 2, far=False)
+        await rn.grab_belts("copper-plate", 2, far=False)
+        await rn.grab_belts("copper-plate", 2, far=True)
+    run(w, old)
+    check("belt search, older mod: ring for the wanted item (17 grabs), 1 grab for an ingredient, none again within "
+          "a minute, and a far search after a near one still searches the ring",
+          len(w.grabs) == 17 + 1 + 1 + 17 and looks(w) == 0, (len(w.grabs), w.calls))
+
+    # a ping that lists belt_search but a mod that refuses it: falls back to the grab search and stops asking
+    w = _LookWorld([5000.0], [{"x": 100.5, "y": 0.5, "item": "iron-plate", "stock": 60}])
+    w.features = ["message", "belt_search"]
+    real_call = w.call
+
+    async def refusing(op, **kw):
+        if op == "belt_search":
+            w.calls.append((op, kw))
+            raise RuntimeError("control.lua: unknown op belt_search")
+        return await real_call(op, **kw)
+    w.call = refusing
+    r, rn = run(w, lambda rn: rn.grab_belts("iron-plate", 50))
+    check("belt search: a mod that refuses the op is searched with grab instead, and not asked again",
+          r.get("ok") and w.inv.get("iron-plate") == 50 and "belt_search" not in rn.mod_features, (r, w.calls))
+
+
 def test_planner_prefers_belts():
     """The planner's instructions say to take items off belts (the serf grabs them by hand) rather than mine ore for
     them, and that the belts stay as they are."""
