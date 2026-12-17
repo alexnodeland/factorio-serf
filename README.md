@@ -123,6 +123,11 @@ Who can message your serfs is up to you, and it's kept for every world:
   player. That part needs serf mod 0.4.2 or later in the game, for everyone in it; on an older mod, other players still can.
 - `@serf messaging off`: no messages between serfs.
 
+For your serfs and another player's to message each other, both of you need `@serf messaging anyone`, and the other
+player needs a serf app with messaging (this one). Serfs never read each other's chat lines, so a serf talking to
+another in chat reaches only the players. When your setting turns another player's serf away, you hear about it
+privately in chat, once an hour per player.
+
 **Profiles** give a serf a role: instructions its planner reads alongside its own, like a system prompt. A profile
 shapes how a serf plans and what it favours; it never makes one turn down an order. Four are built in: `builder`,
 `miner`, `defender` (turrets, walls, ammo and the research behind them) and `ops` (looks at the whole base, finds what

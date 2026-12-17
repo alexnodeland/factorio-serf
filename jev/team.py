@@ -143,6 +143,7 @@ class Team:
         self._far_sent: dict[tuple, list] = {}  # (serf, other player's serf): recent (time, text), not to repeat one
         self._far_in: dict[str, list[float]] = {}  # when other players' serfs messaged, by the player behind them
         self._refused: dict[str, float] = {}  # when a player's serfs were last told no (once an hour each)
+        self._told_refused: dict[str, float] = {}  # when this player last heard their serfs turned someone's away
         hub.route = self._route
 
     # ------------------------------------------------------------------ chat
@@ -445,7 +446,8 @@ class Team:
         name, owner = str(far["name"]), str(far.get("owner") or "another player")
         if self.messaging != "anyone":
             return (f"refused: {name} is {owner}'s serf, and your player lets their serfs message only each other "
-                    "(@serf messaging anyone lets you message other players' serfs, and them yours)")
+                    "(@serf messaging anyone lets you message other players' serfs, and them yours). Serfs don't "
+                    f"read chat, so a chat line won't reach {name}: tell {owner} in chat, or ask your player")
         if "message" not in getattr(sender, "mod_features", ()):
             return "this game's serf mod can't carry messages to other players' serfs (that needs serf mod 0.4.2)"
         if kind == "question":
@@ -484,6 +486,24 @@ class Team:
             self._refused[owner] = now
             await self._note(r, frm, why)
 
+    async def _tell_refused(self, r: Actor, frm: str, owner: str, kind: str, text: str) -> None:
+        """This player hears, privately and once an hour per other player, that their serfs turned another player's
+        serf away, and how to let it in (12-16: "mine aren't reading it", with nothing said on either side)."""
+        now = time.time()
+        if now - self._told_refused.get(owner, 0) <= 3600:
+            return
+        self._told_refused[owner] = now
+        head = f"{frm} ({owner}'s serf) sent {r.name} a {kind} message"
+        tail = (". Your serfs take messages only from each other, so it was turned away: @serf messaging anyone lets "
+                "other players' serfs in.")
+        room = min(70, 300 - len(head) - len(tail) - 5)  # (the mod prints 300 characters)
+        line = short_text(text, room) if room >= 15 else ""
+        msg = (head + (f' ("{line}")' if line else "") + tail)[:300]
+        try:
+            await r.g.call("tell", text=msg)
+        except Exception as e:  # noqa: BLE001
+            r.log({"kind": "error", "where": "tell refused", "error": repr(e)})
+
     async def _inbound(self) -> None:
         while True:
             ev = await self.hub.messages.get()
@@ -505,6 +525,7 @@ class Team:
         you = getattr(self.hub, "you", None) or "my player"
         if self.messaging != "anyone":
             await self._refuse(r, frm, owner, f"{you} lets their serfs take messages only from each other")
+            await self._tell_refused(r, frm, owner, kind, text)
             return
         if r.g.away:
             await self._refuse(r, frm, owner, f"{r.name} is away")
