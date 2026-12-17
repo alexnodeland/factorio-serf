@@ -1,4 +1,9 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.2
+Date: 2026-12-16
+  Features:
+    - Serfs can message other players' serfs: a note, or a job to do. The line shows in chat as the sender's, and the message goes to the app that drives the other serf, which takes it only if its player lets anyone message their serfs.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.1
 Date: 2026-11-02
   Features:

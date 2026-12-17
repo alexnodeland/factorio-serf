@@ -319,6 +319,7 @@ class Hub:
         self.views: list[Game] = []
         self.adds: asyncio.Queue = asyncio.Queue()
         self.removed: asyncio.Queue = asyncio.Queue()
+        self.messages: asyncio.Queue = asyncio.Queue()  # from other players' serfs, through the mod (jev/team.py)
         # chat line -> (names of the serfs that act on it, why); None: every serf acts on every line. Each acting
         # serf gets the line with the reason as `_why` (a serf hands a new order on only when the line reached it as
         # "focus": an order to everyone or to it by name stays where it was sent).
@@ -396,6 +397,9 @@ class Hub:
             kind, agent = ev.get("type"), ev.get("agent")
             if kind == "add":
                 self.adds.put_nowait(ev)
+                continue
+            if kind == "message":  # the team takes it or not (its messaging setting, its limits)
+                self.messages.put_nowait(ev)
                 continue
             if kind == "learn":  # Teach serf: one serf learns it for all (designs go to the shared library)
                 here = [g for g in views if not g.away] or views  # (an away serf only waits to be called back)

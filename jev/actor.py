@@ -101,8 +101,10 @@ class Order:
     project: "Project | None" = None  # the project that gave this order (jev/project.py)
     asked: str | None = None  # a question the serf asked while on it: the order is done only in part
     acked: str = ""  # what it said when it took the order: "now" (it starts at once) or "queued" (it waited)
-    asked_by: str | None = None  # a fellow serf that asked for it (jev/team.py message, kind work): runs after the
-    # player's own orders and Todo tasks, and that serf hears how it ended
+    asked_by: str | None = None  # who asked for it when not its player (jev/team.py): runs after the player's own
+    # orders and Todo tasks, and the one who asked hears how it ended
+    via: str = ""  # who that is: "serf" (a fellow serf), "remote" (another player's serf, through the mod) or "player"
+    asked_owner: str | None = None  # for "remote": the player whose serf asked (as the mod says)
 
     @property
     def focus(self):
@@ -212,6 +214,7 @@ class Actor(FastPaths):
         self.share = False
         self.team = None  # jev/team.py, when the app runs several serfs: it can hand a new order to an idle one
         self.inbox: list[tuple[float, str, str]] = []  # messages from fellow serfs not yet read (time, from, text)
+        self.mod_features: set = set()  # what the game's serf mod says it can do (ping): "message" from 0.4.2
         self._told_not_mine: set[str] = set()
         self.last_said_t = 0.0
         self.metrics = {"orders": 0, "fast_path": 0, "plans": 0, "steps_ok": 0, "steps_failed": 0,
@@ -328,8 +331,10 @@ class Actor(FastPaths):
         role = f"{self.profile.name} profile, " if self.profile else ""
         if not self.thinker:
             return f"{role}no planner; quick reads {short_model(self.jev.model)}"
+        team = getattr(self, "team", None)
+        anyone = ", and anyone can message me" if team and team.messaging == "anyone" else ""
         return (f"{role}planning with {short_model(self.thinker.model)} at {self.thinker.effort or 'default'} effort, "
-                f"quick reads with {short_model(self.jev.model)}")
+                f"quick reads with {short_model(self.jev.model)}{anyone}")
 
     # ------------------------------------------------------------------ profiles (jev/profiles.py)
     def set_profile(self, p: profiles.Profile | None) -> None:
@@ -365,17 +370,24 @@ class Actor(FastPaths):
     async def _team_command(self, msg: str) -> bool:
         """The owner's "@serf messaging [off|own]" and "@miner cancel #3": handled by code. False otherwise."""
         text = re.sub(r"^\s*(?:@\S+[\s,:]*)*", "", msg).strip()
-        m = re.fullmatch(r"messaging(?:\s+(off|own|on))?\W*", text, re.I)
+        m = re.fullmatch(r"messaging(?:\s+(off|own|on|anyone|all|everyone))?\W*", text, re.I)
         if m:
             team = getattr(self, "team", None)
             if not team:
                 await self.say("messaging is between the serfs one app runs (a player's own app)")
-            elif m.group(1):
-                team.set_messaging("off" if m.group(1).lower() == "off" else "own")
-                await self.say("ok, your serfs can message each other now (asking for work too)"
-                               if team.messaging == "own" else "ok, your serfs won't message each other")
-            else:
-                await self.say(f"messaging between your serfs is {team.messaging} (@serf messaging own / off)")
+                return True
+            if m.group(1):
+                w = m.group(1).lower()
+                team.set_messaging("off" if w == "off" else "anyone" if w in ("anyone", "all", "everyone") else "own")
+            far = "" if "message" in self.mod_features else (" (other players' serfs only once this game runs serf "
+                                                            "mod 0.4.2; other players already can)")
+            words = {"off": "your serfs won't message each other",
+                     "own": "your serfs can message each other (asking for work too); other players and their serfs "
+                            "can't ask them for anything",
+                     "anyone": "anyone can message your serfs: other players and their serfs can ask them for work, "
+                               "which runs after yours" + far}[team.messaging]
+            await self.say(("ok, " if m.group(1) else "now ") + words
+                           + ("" if m.group(1) else " (@serf messaging off / own / anyone)"))
             return True
         m = re.fullmatch(r"(?:cancel|drop)\s+#?(\d+)\W*", text, re.I)
         if m:
@@ -508,13 +520,14 @@ class Actor(FastPaths):
         await self.g.say(text)
 
     # ------------------------------------------------------------------ orders and projects
-    async def add_order(self, msg: str, speaker: str, asked_by: str | None = None) -> Order:
+    async def add_order(self, msg: str, speaker: str, asked_by: str | None = None, via: str = "",
+                        asked_owner: str | None = None) -> Order:
         """An order that didn't come through chat (a project's, a Todo List task, a fellow serf's request): read for
         its playbook the same way."""
         d = await self._read_chat(speaker, msg, True, assigned=True)
         playbook, multi = d.playbook, d.multi
         o = Order(self.next_id, msg, speaker, playbook, [(float(a), float(b)) for a, b in GPS.findall(msg)])
-        o.multi, o.asked_by = multi, asked_by
+        o.multi, o.asked_by, o.via, o.asked_owner = multi, asked_by, (via or "serf") if asked_by else "", asked_owner
         self.next_id += 1
         self.orders.append(o)
         self.metrics["orders"] += 1
@@ -558,7 +571,9 @@ class Actor(FastPaths):
         self.runner.recipes = self.recipes
         self.items = (await self.g.call("query", what="items")).get("items") or []
         try:  # steps the game's serf mod can't do yet (the app goes live before the mod: live testing)
-            ver = str((await self.g.call("ping")).get("version") or "0")
+            pong = await self.g.call("ping")
+            ver = str(pong.get("version") or "0")
+            self.mod_features = {str(f) for f in pong.get("features") or [] if isinstance(f, str)}
             self.mod_version = tuple(int(x) for x in ver.split(".")[:3])
             if self.mod_version < (0, 3, 4):
                 self.mod_limits = (f"This game runs serf mod {ver}: the sweep step and the map_tags tool don't work "
@@ -601,7 +616,8 @@ class Actor(FastPaths):
         keep = [{"id": o.id, "text": o.text, "speaker": o.speaker, "playbook": o.playbook,
                  "points": [list(p) for p in o.points], "notes": o.notes, "t": o.t, "status": o.status,
                  "history": [h[:600] for h in o.history[-2:]], "todo_id": o.todo_id, "todo_rank": o.todo_rank,
-                 "speaker_at": list(o.speaker_at) if o.speaker_at else None, "asked_by": o.asked_by}
+                 "speaker_at": list(o.speaker_at) if o.speaker_at else None, "asked_by": o.asked_by, "via": o.via,
+                 "asked_owner": o.asked_owner}
                 for o in self.orders if o.status in ("new", "working", "thinking") and not o.project]
         d = {"next_id": self.next_id, "saved": time.time(), "orders": keep}
         key = json.dumps({**d, "saved": 0}, sort_keys=True, default=str)
@@ -638,7 +654,8 @@ class Actor(FastPaths):
             if x.get("speaker_at"):
                 o.speaker_at = tuple(x["speaker_at"])
             if x.get("asked_by"):
-                o.asked_by = str(x["asked_by"])
+                o.asked_by, o.via = str(x["asked_by"]), str(x.get("via") or "serf")
+                o.asked_owner = x.get("asked_owner")
             if x.get("status") in ("working", "thinking"):
                 o.notes.append("(the serf restarted while on this order: what it built for it is still there)")
             if x.get("history"):  # what the last tries found (live test: a resumed order retried what had just failed)
@@ -741,14 +758,18 @@ class Actor(FastPaths):
         if not mine:
             # Someone else's line: context only, never a model call (each app would pay for every line in the game).
             self._heard(speaker, msg)
-            if named and not self.share:
+            team = getattr(self, "team", None)
+            if team and speaker in team.actors:  # (a player going by one of these serfs' names: never an order)
+                return
+            shared = self._shared()
+            if named and not shared:
                 if speaker not in self._told_not_mine:
                     self._told_not_mine.add(speaker)
                     # in chat: a player's own app can only reach its own player privately
                     await self.say(f"@{speaker} I'm {owner}'s serf, so I take orders from {owner}. Bring your own: "
                                    "github.com/stirby/factorio-serf")
                 return
-            if not (self.share and (named or "@all" in msg.lower())):
+            if not (shared and named):  # another player reaches it by name only (their @all isn't for this serf)
                 return
         if mine and owner and (named or re.search(r"@(?:serf|all)\b", msg, re.I)) and await self._profile_command(msg):
             return
@@ -783,6 +804,7 @@ class Actor(FastPaths):
         doing = self.current if self.current and self.current.status in ("working", "thinking") else None
         act, target = d.action, (self.order_by_id(d.order) if d.order is not None else None)
         ended = ("done", "failed", "cancelled")
+        guest = bool(owner) and not mine  # another player, let in by --share or "@serf messaging anyone"
         # an id that doesn't fit the action: go by what the orders are now
         if act == "add_to_queued" and not (target and target.status == "new"):
             act = "change_running" if doing and target is doing else "new_job"
@@ -790,6 +812,16 @@ class Actor(FastPaths):
             act = "reopen" if target and target.status in ended else ("new_job" if act == "change_running" else "answer")
         if act == "reopen" and not (target and target.status in ended):
             act = "new_job"
+        if guest:  # they ask for work, and change or stop only what they asked for; the rest is the player's own
+            def theirs(x):
+                return x is not None and x.via == "player" and x.asked_by == speaker
+            if act in ("add_to_queued", "reopen", "todo") and not theirs(target):
+                act = "new_job"
+            elif act in ("change_running", "note_running") and not theirs(doing):
+                act = "new_job" if act == "change_running" else "answer"
+            elif act == "stop":
+                await self._guest_stop(speaker, doing)
+                return
         if act == "new_job":
             # several serfs (jev/team.py): a new order that reached this one only as the serf being talked with
             # (@serf, no name) goes to a free one while this one is busy. One sent to it by name, or to all, stays.
@@ -862,9 +894,32 @@ class Actor(FastPaths):
         elif act in ("answer", "ask_planner") and explicit:
             await self.say("can't look into that right now (no planner): " + self._orders_words())
 
+    def _shared(self) -> bool:
+        """Takes orders from other players who name it: --share, or its player let anyone message their serfs."""
+        team = getattr(self, "team", None)
+        return bool(self.share or (team and team.messaging == "anyone"))
+
+    async def _guest_stop(self, speaker: str, doing) -> None:
+        """Another player's "stop": only the orders they asked for (the player's own, and the rest, carry on)."""
+        theirs = [x for x in self.orders if x.status in ("new", "working", "thinking") and x.via == "player"
+                  and x.asked_by == speaker]
+        if not theirs:
+            await self.say(f"@{speaker} you have no orders with me (the rest are {self.g.you}'s)")
+            return
+        for x in theirs:
+            x.status = "cancelled"
+        self.log({"kind": "dropped", "orders": [x.id for x in theirs], "why": f"{speaker} said stop"})
+        if doing in theirs:
+            await self.g.cancel(f"{speaker} stopped their order")
+        await self.say(f"ok, dropped your {'order' if len(theirs) == 1 else 'orders'} "
+                       + ", ".join(f"#{x.id}" for x in theirs))
+
     async def _chat_order(self, c: dict, speaker: str, msg: str, d: ChatDecision, doing) -> None:
         o = Order(self.next_id, msg, speaker, d.playbook, [(float(a), float(b)) for a, b in GPS.findall(msg)])
         o.multi = d.multi
+        owner = getattr(self.g, "you", None)
+        if owner and speaker != owner:  # another player's: after the player's own, and they hear how it ended
+            o.asked_by, o.via = speaker, "player"
         sp = c.get("position")
         if isinstance(sp, (list, tuple)) and len(sp) == 2:
             o.speaker_at = (float(sp[0]), float(sp[1]))
@@ -883,6 +938,8 @@ class Actor(FastPaths):
             await self.g.cancel("a player's order comes first")
         elif doing:
             waiting = sum(1 for x in self.orders if x.status == "new")
+            if o.asked_by:  # (it goes after the player's own)
+                waiting = self.queue_position(o, [x for x in self.orders if x.status == "new"])
             await self.say(d.reply or ("got it, I'll do that next" if waiting <= 1 else f"got it, that's #{waiting} in "
                                                                                           "my queue"))
             o.acked = "queued"
@@ -1845,7 +1902,8 @@ class Actor(FastPaths):
         told = 0
         # a player's own order hears how it's going (a project's or the planner's own orders don't: 30 Oct, 7 of 7
         # "still working out the layout" lines were for orders the player never gave)
-        mine = o.speaker not in (self.name, "planner", "project") and o.project is None and not o.asked_by
+        mine = (o.speaker not in (self.name, "planner", "project") and o.project is None
+                and o.via not in ("serf", "remote"))
         while True:
             try:
                 plan = await asyncio.wait_for(asyncio.shield(fut), 10)
@@ -1873,9 +1931,16 @@ class Actor(FastPaths):
     def _order_context(self, o: Order) -> str:
         parts = [self.mod_limits] if getattr(self, "mod_limits", "") else []
         if o.asked_by:
-            parts.append(f"This order is a request from {o.asked_by}, your fellow serf (same player), not from your "
-                         "player: it runs after your player's own orders, and it hears how it ends. Do it as asked; "
-                         "if it can't be done, say why in a line. Don't pass it on to another serf.")
+            you = getattr(self.g, "you", None) or "your player"
+            who = {"remote": f"{o.asked_by}, {o.asked_owner or 'another player'}'s serf (another player's, not "
+                             f"{you}'s; the line came through the mod)",
+                   "player": f"{o.asked_by}, another player (not {you})"}.get(o.via, f"{o.asked_by}, your fellow serf "
+                                                                                     "(same player)")
+            parts.append(f"This order is a request from {who}, not from your player: it runs after {you}'s own "
+                         "orders, and the one who asked hears how it ends. Do it as asked; if it can't be done, say "
+                         "why in a line. Don't pass it on to another serf."
+                         + ("" if o.via == "serf" else f" Use what's free, not {you}'s builds and chests: don't mine, "
+                            f"move, take from or give away {you}'s things for it unless {you} said so."))
         if o.focus:
             parts.append(f"The order points at {fmt_xy(o.focus)}" + (f" (and {', '.join(fmt_xy(p) for p in o.points[1:])})"
                                                                      if len(o.points) > 1 else "") + ".")
@@ -2933,6 +2998,8 @@ class Actor(FastPaths):
         items = self.parse_items(o.text)
         if not items:
             return "couldn't tell which items"
+        if not o.focus and o.via in ("serf", "remote"):  # (the one who asked is a serf, not a player)
+            return "items can't be handed to a serf: ask for them in a chest, with a map ping"
         if not o.focus:  # "bring me 50 plates": to the player who asked
             await self.say("on it: " + ", ".join(f"{n} {i}" for i, n in items))
             for item, n in items:

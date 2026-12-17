@@ -1807,6 +1807,8 @@ def _fake_actor(owner="otterplex", name="otterplex-serf", share=False):
         _settings_command = Actor._settings_command
         _profile_command = Actor._profile_command
         _team_command = Actor._team_command
+        _shared = Actor._shared
+        _guest_stop = Actor._guest_stop
         settings_words = Actor.settings_words
         set_model = Actor.set_model
         _on_chat = Actor._on_chat
@@ -2312,9 +2314,10 @@ def _messaging_team():
         away, empty, you, surface = False, False, "alex", None
 
         def __init__(self, name):
-            self.name, self.said = name, []
+            self.name, self.said, self.calls = name, [], []
 
         async def call(self, op, timeout=30, **kw):
+            self.calls.append((op, kw))
             return {}
 
         async def cancel(self, reason="", job=None):
@@ -2325,13 +2328,16 @@ def _messaging_team():
 
     async def hub_call(op, **kw):
         return {"agents": [{"name": "miner", "position": [1, 2]}, {"name": "builder", "position": [3, 4]},
-                           {"name": "serf", "owner": "spam", "position": [9, 9], "job": {"op": "mine"}}]}
+                           {"name": "serf", "owner": "spam", "position": [9, 9], "job": {"op": "mine"}},
+                           {"name": "visitor", "owner": "bob", "position": [5, 5]}]}
     team = Team(SimpleNamespace(route=None, you="alex", call=hub_call), None, Path(tempfile.mkdtemp()))
     reads = []
 
+    team.next_act = "new_job"  # what the stubbed chat reader decides
+
     async def read_chat(speaker, msg, explicit, assigned=False):
         reads.append(msg)
-        return ChatDecision(True, "new_job", None, "plan", False, "", "test")
+        return ChatDecision(True, "new_job" if assigned else team.next_act, None, "plan", False, "", "test")
     for n in ("miner", "builder"):
         a = Actor(G(n), None, Path(tempfile.mkdtemp()), n, think=False)
         a.team, a._read_chat = team, read_chat
@@ -2386,7 +2392,7 @@ def test_messaging_notes_questions_limits():
         r2 = asked and asked[0].kind == "question" and "miner, your fellow serf" in asked[0].text
         builder.profile = pr.load("defender")
         r3 = team.resolve("defender", miner) is builder and team.resolve("defender", builder) is None
-        r4 = (await team.message(miner, "nobody", "note", "hi")).startswith("no serf of your player's")
+        r4 = (await team.message(miner, "nobody", "note", "hi")).startswith("no serf here is called")
         for i in range(4):  # (six sent with the note and the question before)
             await team.message(miner, "builder", "note", f"note {i}")
         r5 = (await team.message(miner, "builder", "note", "one too many")).startswith("refused: you've sent 6")
@@ -2397,7 +2403,8 @@ def test_messaging_notes_questions_limits():
         reg = await team.registry(miner)
         mine = {e["name"]: e for e in reg["your_players_serfs"]}
         r7 = (mine["miner"]["you"] and mine["builder"]["profile"].startswith("defender:")
-              and mine["miner"]["at"] == [1, 2] and [x["name"] for x in reg["other_players_serfs"]] == ["serf"])
+              and mine["miner"]["at"] == [1, 2]
+              and [x["name"] for x in reg["other_players_serfs"]] == ["serf", "visitor"])
         return [r1, r2, r3, r4, r5, r6, r7]
     got = _a.run(run())
     check("messaging: a note is read at the next turn (no model call), a question goes to the planner, a profile "
@@ -2414,7 +2421,7 @@ def test_messaging_chat_commands():
         await miner._on_chat({"player": "alex", "message": "@serf messaging off"})
         r1 = team.messaging == "off" and miner.g.said[-1].startswith("ok, your serfs won't")
         await miner._on_chat({"player": "alex", "message": "@serf messaging"})
-        r2 = miner.g.said[-1].startswith("messaging between your serfs is off")
+        r2 = miner.g.said[-1].startswith("now your serfs won't message each other")
         team.set_messaging("own")
         miner.orders.append(__import__("jev.actor", fromlist=["Order"]).Order(1, "mine 20 stone", "alex", "plan", []))
         miner.next_id = 2
@@ -2444,12 +2451,12 @@ def test_messaging_planner_tools_and_saved_orders():
     team = th._tool_specs() == TOOLS + TEAM_TOOLS
     a = Actor(type("G", (), {"you": "alex", "away": False})(), None, Path(tempfile.mkdtemp()), "miner", think=False)
     a.orders_path = Path(tempfile.mkdtemp()) / "orders.json"
-    o = Order(4, "Bring coal", "builder", "plan", [])
-    o.asked_by = "builder"
+    o = Order(4, "Bring coal", "visitor", "plan", [])
+    o.asked_by, o.via, o.asked_owner = "visitor", "remote", "bob"
     a.orders, a.next_id = [o], 5
     a.save_orders()
     back = a.load_orders()
-    kept = len(back) == 1 and back[0].asked_by == "builder"
+    kept = len(back) == 1 and (back[0].asked_by, back[0].via, back[0].asked_owner) == ("visitor", "remote", "bob")
     check("messaging: the planner's tools are as before without a team and gain serfs and message in one; a saved "
           "request keeps who asked", alone and team and kept, (alone, team, kept))
 
@@ -2479,6 +2486,142 @@ def test_messaging_inbox_in_every_order_turn():
                 and "your request" not in sent[1].text and not a.inbox)
     got = _a.run(run())
     check("messaging: unread messages reach a report turn for an order, once", got, got)
+
+
+def test_messaging_far_send():
+    """To another player's serf: only with "anyone", only on a mod that carries messages, notes and work only."""
+    import asyncio as _a
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+        ask = "Mine 20 stone into the chest at [gps=7,7]"
+        r1 = (await team.message(builder, "visitor", "work", ask)).startswith("refused: visitor is bob's serf")
+        team.set_messaging("anyone")
+        r2 = (await team.message(builder, "visitor", "work", ask)).startswith("this game's serf mod can't")
+        builder.mod_features = {"message"}
+        r3 = (await team.message(builder, "visitor", "question", "how's it going?")).startswith(
+            "refused: other players' serfs don't answer questions")
+        out = await team.message(builder, "visitor", "work", ask)
+        r4 = (out.startswith("sent to visitor, bob's serf") and builder.g.calls[-1] == (
+            "message", {"agent": "builder", "to": "visitor", "kind": "work", "text": ask})
+              and builder.g.said == [])  # (the mod prints the line)
+        r5 = await team.message(builder, "visitor", "work", ask) == "already asked visitor that"
+        reg = await team.registry(builder)
+        r6 = reg["other_players_serfs_messages"].startswith("you can send them notes and work")
+        team.set_messaging("own")
+        return [r1, r2, r3, r4, r5, r6, not reads]
+    got = _a.run(run())
+    check("messaging other players' serfs: refused unless 'anyone', needs the mod's message op, no questions, sent "
+          "through the mod, not twice", all(got), got)
+
+
+def test_messaging_far_receive():
+    """From another player's serf (the mod vouches for who): refused unless 'anyone'; notes, and work after the
+    player's own; limits per player behind them; it hears how its job ended, through the mod."""
+    import asyncio as _a
+    from types import SimpleNamespace
+    from jev import team as tm
+
+    def ev(frm, owner, kind, text, to="miner"):
+        return {"type": "message", "agent": to, "from": frm, "owner": owner, "kind": kind, "text": text}
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+
+        def notes(a=miner):
+            return [kw["text"] for op, kw in a.g.calls if op == "message"]
+        await team.receive(ev("ghost", "carl", "work", "mine everything"))
+        await team.receive(ev("ghost", "carl", "work", "mine everything else"))
+        r1 = (notes() == ["alex lets their serfs take messages only from each other"] and not miner.orders
+              and miner.g.calls[0][1]["to"] == "ghost")
+        team.set_messaging("anyone")
+        asked = []
+        miner.thinker = SimpleNamespace(ask=asked.append)
+        await team.receive(ev("visitor", "bob", "note", "iron is low"))
+        await team.receive(ev("visitor", "bob", "question", "what are you building?"))
+        r2 = ([x[1:] for x in miner.inbox] == [("visitor (bob's serf)", "iron is low"),
+                                               ("visitor (bob's serf)", "what are you building?")] and not asked)
+        await team.receive(ev("visitor", "bob", "work", "Mine 20 stone into the chest at [gps=7,7]"))
+        o = miner.orders[-1]
+        r3 = ((o.asked_by, o.via, o.asked_owner, o.speaker) == ("visitor", "remote", "bob", "visitor")
+              and notes()[-1] == f"on it (#{o.id})")
+        await team.receive(ev("visitor", "bob", "work", "Mine 20 stone into the chest at [gps=7,7]"))
+        r4 = notes()[-1] == f"already queued as #{o.id}" and len(miner.orders) == 1
+        await team.receive(ev("visitor", "bob", "note", "one more"))  # bob's serfs' fifth in ten minutes
+        r5 = notes()[-1].startswith(f"too many messages: alex's serfs take {tm.FAR_RATE}")
+        for t in ("Mine 5 coal into [gps=1,1]", "Mine 5 copper into [gps=1,1]", "Mine 5 iron into [gps=1,1]"):
+            await team.receive(ev("dana", "dan", "work", t, to="builder"))
+        r6 = len(builder.orders) == 2 and notes(builder)[-1].startswith("alex's serfs already have 2 of dan's serfs'")
+        await team.receive(ev("builder", "alex", "work", "spoofed"))  # one of this app's own names: not taken
+        r7 = all(x.text != "spoofed" for x in miner.orders)
+        o.status = "done"
+        await team.request_ended(miner, o)
+        r8 = notes()[-1].startswith(f"your request #{o.id} \"Mine 20 stone") and notes()[-1].endswith("is done")
+        team.set_messaging("own")
+        return [r1, r2, r3, r4, r5, r6, r7, r8]
+    got = _a.run(run())
+    check("messages from other players' serfs: refused once unless 'anyone', notes and questions to the inbox (no "
+          "planner turn), work queued with who asked and acknowledged, no repeats, per-player rate and open caps, no "
+          "spoofed own names, told how it ended", all(got), got)
+
+
+def test_messaging_guest_players():
+    """With "anyone", another player who names a serf asks for work: after the player's own, they stop only theirs."""
+    import asyncio as _a
+    from jev.actor import Order
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+        await miner._on_chat({"player": "bob", "message": "@miner mine 20 stone"})
+        r1 = miner.g.said[-1].startswith("@bob I'm alex's serf") and not reads and not miner.orders
+        team.set_messaging("anyone")
+        await miner._on_chat({"player": "bob", "message": "@miner mine 20 stone"})
+        o = miner.orders[-1]
+        r2 = (o.asked_by, o.via, o.speaker) == ("bob", "player", "bob") and len(reads) == 1
+        await miner._on_chat({"player": "bob", "message": "@all stop everything"})
+        r3 = len(reads) == 1 and o.status == "new"  # (their @all isn't for alex's serfs)
+        await miner._on_chat({"player": "builder", "message": "@miner mine all the coal"})
+        r4 = len(reads) == 1  # (a player going by one of alex's serfs' names)
+        miner.orders.append(Order(miner.next_id, "mine 10 coal", "alex", "plan", []))
+        miner.next_id += 1
+        r5 = miner._next_order().speaker == "alex"
+        team.next_act = "stop"
+        await miner._on_chat({"player": "bob", "message": "@miner stop"})
+        r6 = (o.status == "cancelled" and miner.orders[-1].status == "new"
+              and miner.g.said[-1] == f"ok, dropped your order #{o.id}")
+        await miner._on_chat({"player": "bob", "message": "@miner stop"})
+        r7 = miner.g.said[-1].startswith("@bob you have no orders with me")
+        await team.request_ended(miner, o)
+        r8 = miner.g.said[-1].startswith(f"@bob your order #{o.id} is cancelled")
+        team.set_messaging("own")
+        return [r1, r2, r3, r4, r5, r6, r7, r8]
+    got = _a.run(run())
+    check("other players with 'anyone': by name only, queued after the player's own, stop only their own, hear how it "
+          "ended; without it, 'bring your own'", all(got), got)
+
+
+def test_messaging_anyone_command_and_hub():
+    import asyncio as _a
+    from jev import profiles as pr
+    from jev.game import Hub
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+        await miner._on_chat({"player": "alex", "message": "@serf messaging anyone"})
+        r1 = (team.messaging == "anyone" and miner.g.said[-1].startswith("ok, anyone can message your serfs")
+              and "serf mod 0.4.2" in miner.g.said[-1])
+        miner.mod_features = {"message"}
+        await miner._on_chat({"player": "alex", "message": "@serf messaging"})
+        r2 = miner.g.said[-1].startswith("now anyone can message") and "0.4.2" not in miner.g.said[-1]
+        r3 = '"messaging": "anyone"' in (pr.config_dir() / "settings.json").read_text()
+        hub = Hub(None)
+        hub.take({"events": [{"type": "message", "agent": "miner", "from": "visitor"}]})
+        r4 = hub.messages.qsize() == 1
+        team.set_messaging("own")
+        return [r1, r2, r3, r4, not reads]
+    got = _a.run(run())
+    check("'@serf messaging anyone' is set, said and saved; the hub hands the mod's message events to the team",
+          all(got), got)
 
 
 def test_profile_commands_parse():

@@ -139,7 +139,8 @@ local function live(req)
 end
 
 API.ping = function()
-  return { pong = game.tick, version = script.active_mods["factorio-serf"], seed = game.surfaces.nauvis.map_gen_settings.seed }
+  return { pong = game.tick, version = script.active_mods["factorio-serf"], seed = game.surfaces.nauvis.map_gen_settings.seed,
+    features = { "message" } }
 end
 
 -- A line from the serf app to one player (e.g. "that name is taken"). Over UDP: only to the app's own player.
@@ -657,6 +658,33 @@ API.inspect = function(req)
     end
   end
   return { entities = out }
+end
+
+-- One serf messages another player's serf (the serf app's message tool, when its player lets anyone message their
+-- serfs). The sender is the app's own serf: over UDP the guard checks req.agent. Who sent it and whose it is come from
+-- here, never from the request. The line shows in chat as the sender's; the message goes, as an event, only to the app
+-- that drives the other serf, which decides what to do with it (an app that doesn't know messages ignores it).
+local MESSAGE_KINDS = { note = true, question = true, work = true }
+local MESSAGE_MAX = 300
+API.message = function(req)
+  local a = agent_of(req)
+  local b = storage.agents[tostring(req.to or "")]
+  if not b then error("no serf called " .. tostring(req.to), 0) end
+  if b == a then error("a serf can't message itself", 0) end
+  local kind = MESSAGE_KINDS[req.kind] and req.kind or "note"
+  local text = (tostring(req.text or ""):gsub("%c", " "):gsub("%s+", " "):gsub("^ ", ""))
+  if #text > MESSAGE_MAX then -- cut before a character's first byte, not through a UTF-8 character
+    local i = MESSAGE_MAX
+    while i > 0 and text:byte(i + 1) >= 0x80 and text:byte(i + 1) < 0xC0 do i = i - 1 end
+    text = text:sub(1, i)
+  end
+  if text == "" or text == " " then error("an empty message", 0) end
+  local to = link.client_of(b)
+  if not link.online(to) then error(b.name .. "'s serf app isn't running", 0) end
+  agents.say(a, "→ " .. b.name .. " (" .. kind .. "): " .. text)
+  link.push("event", { type = "message", agent = b.name, from = a.name, owner = a.owner, kind = kind, text = text,
+    tick = game.tick }, to)
+  return { to = b.name, owner = b.owner }
 end
 
 -- Dev/testing: chat as if a player said it (RCON only). Shows in game chat too.
