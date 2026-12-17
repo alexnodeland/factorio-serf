@@ -286,6 +286,8 @@ h2 {
 .copy.done { background: var(--print); color: #10243A; }
 .needs { margin-top: 28px; max-width: var(--measure); color: var(--dust); font-size: 1rem; }
 .needs strong { color: var(--chalk); }
+.paths { margin: 0 0 12px; padding: 0; list-style: none; font-size: .95rem; color: var(--dust); }
+.paths li { margin-bottom: 4px; }
 .dl { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0 4px; }
 .dl .btn { padding: 10px 14px; font-size: .95rem; }
 
@@ -597,11 +599,16 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
       </li>
       <li>
         <h3>Add the mod</h3>
-        <p>Put the zip, still zipped, in Factorio's <code>mods</code> folder. Everyone in a game needs the same version.</p>
+        <p>Put the zip, still zipped, in Factorio's <code>mods</code> folder, and take out any other serf zip. Everyone in a game needs the same version.</p>
         <div class="dl">
           <a class="btn go" href="https://github.com/alexnodeland/factorio-serf/releases/download/mod-0.4.3/factorio-serf_0.4.3.zip">Mod 0.4.3</a>
           <a class="btn" href="https://github.com/alexnodeland/factorio-serf/releases/tag/mod-0.4.4">0.4.4 for Macs (untested)</a>
         </div>
+        <ul class="paths">
+          <li>Windows: <code>%APPDATA%\Factorio\mods</code></li>
+          <li>Mac: <code>~/Library/Application Support/factorio/mods</code></li>
+          <li>Linux: <code>~/.factorio/mods</code></li>
+        </ul>
         <p>Then set Factorio's launch options (Steam: Properties) to:</p>
         <div class="copyline"><code>--enable-lua-udp 27200</code><button class="copy" type="button">Copy</button></div>
       </li>
@@ -806,7 +813,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
 
 <article class="chapter" id="host">
   <h3>Hosting a world</h3>
-  <p>The server needs the mod and nothing else: each player's serf runs on their own computer. Players joining download the mod from the server, so give everyone the same zip.</p>
+  <p>The server needs the mod and nothing else: each player's serf runs on their own computer. Factorio's mod sync downloads from the mod portal, which doesn't have this fork's mod, so every player puts the same zip in their own mods folder.</p>
   <table>
     <thead><tr><th>Mod setting (map)</th><th>What it does</th></tr></thead>
     <tbody>
@@ -821,11 +828,11 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
 <article class="chapter" id="trouble">
   <h3>Troubleshooting</h3>
   <h4><code>/serf add</code> says no serf app is connected for you</h4>
-  <p>The app isn't running, or Factorio was started without <code>--enable-lua-udp 27200</code>. Set the launch option, restart Factorio, run <code>serf</code>, and type <code>/serf add</code> again.</p>
+  <p>The app isn't running, or Factorio was started without <code>--enable-lua-udp 27200</code>. Set the launch option, restart Factorio, run <code>serf</code>, and type <code>/serf add</code> again. The message links to the original project: install this fork's app instead (step 2 of Get started).</p>
   <h4>Joining a friend's game says the mods don't match</h4>
-  <p>Use the exact zip the host uses. If Factorio offers to sync mods, check afterwards that the serf mod is still switched on in the Mods menu: syncing can turn it off.</p>
+  <p>Use the exact zip the host uses. Factorio's sync downloads from the mod portal, which has only the original 0.4.0, so it can't fetch this mod and may switch yours off. After a sync, check that the serf mod is still on in the Mods menu.</p>
   <h4>On a Mac, looks around a busy base time out</h4>
-  <p>macOS won't send a UDP packet over 9 KB, and mods before 0.4.4 send big replies in bigger packets. The app tells you in chat when this applies. Use mod 0.4.4 (everyone in the game needs it), or until then run this in Terminal and restart Factorio. It lasts until the Mac restarts.</p>
+  <p>macOS won't send a UDP packet over 9 KB, and mods before 0.4.4 send big replies in bigger packets. The app tells you in chat when this applies. Mod 0.4.4 fixes it, though it hasn't been tested in a game yet, and everyone in the game needs it. Until then, running this in Terminal and restarting Factorio should get the replies through. It lasts until the Mac restarts.</p>
   <div class="copyline"><code>sudo sysctl -w net.inet.udp.maxdgram=65535</code><button class="copy" type="button">Copy</button></div>
   <h4>A friend's serfs can't reach mine</h4>
   <p>Both of you need <code>@serf messaging anyone</code>, and the friend needs this app. Serfs talking in chat don't count: they never read each other's lines.</p>
@@ -1048,7 +1055,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
       await sleep(900, tok);
       await say("serf", "on it: 20 inserter", tok);
       walk(s, 900, 585, tok);
-      await sleep(1300, tok);
+      await sleep(450, tok);
       await order("stop", tok);
       run++; tok = run;
       s.g.classList.remove("walking");
