@@ -31,6 +31,7 @@ PLACE_ITEM = {"straight-rail": "rail", "curved-rail-a": "rail", "curved-rail-b":
 # within FISH_REACH tiles of the serf (jobs.lua find_mine_target), so no mod change is needed.
 FISH, FISH_ITEM, FISH_EACH, FISH_REACH = "fish", "raw-fish", 5, 256
 FISH_DEFAULT = 20     # raw fish to catch when a step or order names no number
+PICK_MARKED_MAX = 128.0  # pick_marked's widest radius: every round re-sweeps its box with zone calls (actor.MARKED_MAX)
 
 # Hand-grabbing off belts (Runner.grab_belts). The mod's grab searches 64 tiles around a point and gives up after
 # ~30 s; Martin: "raise the radius to 128 for hand grabbing, and give it 2 mins of grab time". The app gets there
@@ -1853,7 +1854,7 @@ class Runner:
 
     async def _do_pick_marked(self, s):
         """Pick up every thing a player marked for removal (a deconstruction planner) within `radius` (default 16,
-        max 256) of x,y, contents included, and nothing that isn't marked (#899). Where they are comes from the mod's
+        max PICK_MARKED_MAX) of x,y, contents included, and nothing that isn't marked (#899). Where they are comes from the mod's
         read-only `zone` op, which lists 40 marked things per call: the box is split and asked again until all are
         listed, and looked at again after each round of pick-ups until none are left (or only ones that failed).
         A player marking a thing is the go-ahead to take it, so each pick-up passes force_pickup; each one is by
@@ -1863,7 +1864,7 @@ class Runner:
         p = _xy(s)
         if p is None:
             return {"ok": False, "msg": "pick_marked needs x and y (the marked tool says where marked things are)"}
-        rad = max(1.0, min(float(s.get("radius") or 16), 256.0))
+        rad = max(1.0, min(float(s.get("radius") or 16), PICK_MARKED_MAX))
         box = (p[0] - rad, p[1] - rad, p[0] + rad, p[1] + rad)
         where = f"within {rad:g} tiles of {p[0]:g},{p[1]:g}"
 

@@ -215,6 +215,10 @@ def short_model(model: str) -> str:
 # ------------------------------------------------------------------ marked things and ghosts (stage 12)
 # The mod's `zone` op lists at most 40 things marked for removal ("blockers") and 8 ghost positions per box.
 ZONE_CAPS = {"removal": 40, "ghosts": 8}
+# Each zone call also walks every building in its box (the mod's low-fuel list) in one tick, and a sweep re-asks
+# a box's quarters: big boxes stutter a big base. So the marked tool looks MARKED_AROUND tiles around the serf when
+# no spot is named, and MARKED_MAX at most (review of #13).
+MARKED_AROUND, MARKED_MAX = 128.0, 256.0
 MARKED_WHAT = {"removal": "marked for removal", "ghosts": "ghosts (planned buildings)"}
 
 
@@ -1938,10 +1942,10 @@ class Actor(FastPaths):
                 else:
                     pos = (await self.g.me()).get("position") or [0, 0]
                     center, around = (float(pos[0]), float(pos[1])), True
-                    radius = float(a.get("radius") or 256)
+                    radius = float(a.get("radius") or MARKED_AROUND)
             except (TypeError, ValueError):
                 return "marked needs numbers for x, y and radius"
-            radius = max(4.0, min(radius, 512.0))
+            radius = max(4.0, min(radius, MARKED_MAX))
             box = (center[0] - radius, center[1] - radius, center[0] + radius, center[1] + radius)
 
             async def zone(op, **kw):

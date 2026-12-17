@@ -657,6 +657,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
     <li><code>@serf swap the belts on the line at [gps] for red ones</code></li>
     <li><code>@serf set up an iron mine on the patch at [gps] and belt the ore to [gps]</code></li>
     <li><code>@serf two more just like it at [gps] and [gps]</code></li>
+    <li><code>@serf catch 20 fish</code> or <code>@serf go fishing</code>: code does it, with no planner. <code>@serf bring me some fish</code> takes them from storage first.</li>
   </ul>
   <p>Anything else goes to the planner. When it has nothing to do, the planner looks over what the fast paths built.</p>
   <h4>Changing your mind</h4>
@@ -667,6 +668,8 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
   </ul>
   <h4>Where it gets materials</h4>
   <p>Like a player in a bot base. In or near a logistic network with robots that holds the items, robots bring them. Next come your malls, then other chests, and it hand-crafts only what isn't stored on its planet. When storage can't supply an item, it grabs it off any belt carrying it up to 128 tiles away. It only takes items and never changes a belt.</p>
+  <h4>Marked for removal</h4>
+  <p>Mark things with a deconstruction planner and say <code>@serf pick up what's marked for removal and put it in the mall</code>. It finds where they are, picks up every marked thing with what's inside, and nothing that isn't marked. With no place named it looks 128 tiles around itself.</p>
   <h4>Malls</h4>
   <p>Put a map tag whose text starts with <code>serf:mall</code> in the middle of a mall (<code>serf:mall main mall</code>: the words after it are for people). Every chest and machine output within 48 tiles of the tag is the mall. After robots, serfs take from the malls on their planet first, however far away. For an item a mall makes but has run out of, a serf waits there up to 3 minutes before it mines, and says so in chat.</p>
 </article>
@@ -1133,6 +1136,9 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
       ["@serf swap the belts on the line at [gps] for red ones", "Upgrades in place."],
       ["@serf set up an iron mine on the patch at [gps] and belt the ore to [gps]", "Drills, power and a belt."],
       ["@serf two more just like it at [gps] and [gps]", "Copies what it just built."],
+      ["@serf catch 20 fish", "Catches raw fish at the nearest water. go fishing works too."],
+      ["@serf bring me some fish", "Raw fish from storage first, then caught, handed to you."],
+      ["@serf pick up what's marked for removal", "Finds marked things and picks them up, contents too."],
     ]],
     ["Questions and projects", [
       ["@serf how do I make plastic?", "Answers from this game's recipes and the wiki."],

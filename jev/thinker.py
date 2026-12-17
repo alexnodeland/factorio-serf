@@ -58,7 +58,7 @@ Step ops (each step is an object {{"do": op, ...}}):
   power x y [from=[x,y]] [item]             run poles from the nearest powered pole (or from) to x,y
   fetch item count | craft recipe count | mine name count | mine_at x y [name] (pick up one entity; with name, only that kind, never a neighbour when x,y is a tile off)
   fish count                                catch fish until you carry `count` more raw fish (default 20): walks to the nearest water with fish (within 256 tiles) and catches them from the shore, 5 raw fish per fish. Fails saying there are no fish when none are within reach. Getting raw fish any other way (fetch, a build that needs it) takes it from storage first and fishes only for the rest
-  pick_marked x y [radius]                  pick up every thing a player marked for removal (deconstruction planner) within radius (default 16, max 256) of x,y, contents included, however many, and nothing that isn't marked. Find where they are with the marked tool first; then put what came back where the order says (e.g. into the mall's chests)
+  pick_marked x y [radius]                  pick up every thing a player marked for removal (deconstruction planner) within radius (default 16, max 128) of x,y, contents included, however many, and nothing that isn't marked. Find where they are with the marked tool first; then put what came back where the order says (e.g. into the mall's chests)
   research tech [first=true: to the front of the queue, with its unresearched prerequisites] [remove=true: take it out of the queue] (or tech="cheapest") | move x y | follow player [seconds] | wait seconds | say text
   hop planet                                go to another planet's spawn (nauvis, vulcanus, ...: only planets someone has been to). It stores everything carried in chests here first (armor, guns and ammo go along) and arrives empty-handed. Coordinates after it are that planet's. The only way to another planet: never plan a walk to one
   configure x y requests={{..}}|filter=item | limit x y slots
@@ -149,11 +149,11 @@ TOOLS = [
     ("marked", "Where things marked for removal (a player's deconstruction planner) are: how many, in groups with "
                "a centre and a count, and each one's position and name; only marked things. what=ghosts: the same "
                "for ghosts (planned buildings). With x,y: around that spot (radius, default 64); without: around "
-               "you (default 256), not the whole planet, and it says how many the planet has in all. Use it when "
+               "you (default 128), not the whole planet, and it says how many the planet has in all. Use it when "
                "an order is about marked things or ghosts and you don't know where they are; the "
                "pick_marked step then picks up the marked ones.",
      {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"},
-                                       "radius": {"type": "number", "description": "max 512"},
+                                       "radius": {"type": "number", "description": "max 256"},
                                        "what": {"type": "string", "enum": ["removal", "ghosts"]}}}),
     ("techs", "Research: what's being researched, the queue, and what can be researched next with its packs "
               "(trigger techs say what unlocks them instead).", {"type": "object", "properties": {}}),
