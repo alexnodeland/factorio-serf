@@ -1,5 +1,8 @@
 # factorio-serf
 
+**[The landing page and manual](https://alexnodeland.github.io/factorio-serf/)**: what it does, how to start, and
+everything you can say to it.
+
 A Factorio 2.1 character, the serf, that plays next to you and takes orders from chat. It plays by the same rules as
 a human player: it walks, reaches, carries and crafts like one. It splits the work:
 - **Opus** reads every chat line (one quick, low-effort call with the situation: what it's doing, its queue, what
@@ -25,9 +28,11 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how the parts fit together.
 Every player who wants a serf does this on their own computer:
 1. Install [Claude Code](https://claude.com/claude-code) and log in with your own Claude account.
 2. Install the app (Python 3.10 or newer and [pipx](https://pipx.pypa.io)):
-   `pipx install git+https://github.com/stirby/factorio-serf`
-3. In Factorio, install the **Serf** mod from the mod portal (Mods, then Install). In Steam, set Factorio's launch
-   options to `--enable-lua-udp 27200`.
+   `pipx install git+https://github.com/alexnodeland/factorio-serf`
+3. Download the mod from this fork's [releases](https://github.com/alexnodeland/factorio-serf/releases) (0.4.3; the
+   mod portal has only 0.4.0, without this fork's features) and put the zip, still zipped, in Factorio's `mods`
+   folder. Everyone in a game needs the same version. In Steam, set Factorio's launch options to
+   `--enable-lua-udp 27200`.
 4. Start Factorio and load or join a game with Serf on. Run `serf`, then type `/serf add` in the game chat.
 
 The app talks only to your own game, on your own Claude login, and drives only the serfs you added: in multiplayer
