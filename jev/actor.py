@@ -25,7 +25,7 @@ from typing import Awaitable, Callable
 from . import craft, decide, profiles, quickbuild
 from .project import OBVIOUS, Project
 from .rcon import RconError
-from .fastpaths import FastPaths
+from .fastpaths import FastPaths, fishing_order
 from .game import Game
 from .lint import lint, plan_points
 from .steps import Runner, describe, parse_missing, plan_needs, resolve_refs, step_end
@@ -172,7 +172,8 @@ def parse_settings(msg: str) -> tuple[str, str] | None:
 HELP = (
     "talk to me: @serf <what to do> (with several serfs, the one you talked with last, or a free one); @<name> for one "
     "of them; @mine or @team for all of your own serfs; @all for every player's serfs (your own, plus other players' "
-    "when messaging allows). stop drops everything; @<name> cancel #3 drops one order.",
+    "when messaging allows). stop drops everything; @<name> cancel #3 drops one order. @serf catch 20 fish (or go "
+    "fishing) catches raw fish at the nearest water.",
     "serfs: /serf add [name] [model] [profile] brings in one more (/serf add bob sonnet builder; named builder, "
     "miner, defender or ops, it takes that role); /serf "
     "remove [name] sends one away (you get its items); /serf leave or join [name]; /serf tasks (Ctrl+Shift+J) shows "
@@ -1560,6 +1561,13 @@ class Actor(FastPaths):
             except Exception:  # noqa: BLE001
                 pass
         await self.g.status(text="")  # the task line shows the order; steps fill this in
+        # "catch 20 fish", "go fishing": code reads it and the serf fishes; no model, no planner (stage 10). With a
+        # map spot, or among other jobs, it's the planner's (its fish step). The numbered-list check below runs too late
+        # for this path, and the rules reader (--no-think) rarely sets multi, so both are asked here; fishing_order
+        # itself turns down "go fishing then build 10 drills".
+        want = None if o.multi or o.points or self._numbered(o.text) else fishing_order(o.text)
+        if want:
+            return await self._quick_fish(o, want)
         if o.project is None and o.speaker != self.name and not o.asked_by and self.thinker and self.allow_projects \
                 and OBVIOUS.search(o.text):
             goal = re.sub(r"@\S+\s*", "", o.text).strip()

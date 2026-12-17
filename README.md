@@ -61,8 +61,12 @@ Talk to it with `@serf`, for example:
 - `@serf swap the belts on the line at [gps=..] for red ones`
 - `@serf set up an iron mine on the patch at [gps=..] and belt the ore to [gps=..]`
 - `@serf two more just like it at [gps=..] and [gps=..]`
+- `@serf catch 20 fish` (or `go fishing`, `bring me some fish`)
 
-None of these need the planner: Sonnet reads the order (a few seconds) and code does it. Anything it isn't sure of
+None of these need the planner: Sonnet reads the order (a few seconds) and code does it. A fishing order is read by
+code alone: the serf walks to the nearest water with fish (within 256 tiles) and catches the raw fish asked for (20
+with no number; each fish gives 5) from the shore, says what it caught, and hands them over when asked to bring them.
+Raw fish any other job needs comes from storage first, then by fishing. Anything it isn't sure of
 goes to the planner, which also looks over what the actor built by itself when it has nothing else to do. A plan that
 doesn't get there sends the next one at max thinking effort. Add `--no-think` to run with Sonnet and code only (also
 what happens when Opus hits a usage limit): chat then follows plain rules (a line with `@serf` is an order, "stop"

@@ -5,7 +5,7 @@ A step is a dict {"do": <op>, ...}. Ops:
   rotate x y direction | place name x y [direction] [recipe] [pickup|drop] | set_recipe x y recipe
   connect item from to [end_direction] | ghosts entities=[{name,x,y,direction,recipe}] | stamp string x y [direction]
   build_ghosts [x y radius] | fetch item count | craft recipe count | mine name count | mine_at x y
-  pick_marked x y [radius]
+  pick_marked x y [radius] | fish count
   insert x y item [count] | take x y [item] [count] | empty_chest x y | refuel x y [fuel] | power x y [from]
   research tech | wait seconds | say text | move x y
 Each returns {"ok": bool, "msg": str, ...}. The runner never decides what to do about a failure: the actor does.
@@ -26,6 +26,11 @@ log = logging.getLogger("jev.steps")
 FUELS = ("coal", "wood", "solid-fuel")
 MINEABLE = {"wood": "tree", "iron-ore": "iron-ore", "copper-ore": "copper-ore", "stone": "stone", "coal": "coal"}
 PLACE_ITEM = {"straight-rail": "rail", "curved-rail-a": "rail", "curved-rail-b": "rail"}
+# Fishing (stage 10). A fish is an entity in water; catching one by hand from the shore gives FISH_EACH raw fish. The
+# mod's mine op catches them (name=fish, count = fish to catch, walking to the shore) and looks for the nearest one
+# within FISH_REACH tiles of the serf (jobs.lua find_mine_target), so no mod change is needed.
+FISH, FISH_ITEM, FISH_EACH, FISH_REACH = "fish", "raw-fish", 5, 256
+FISH_DEFAULT = 20     # raw fish to catch when a step or order names no number
 
 # Hand-grabbing off belts (Runner.grab_belts). The mod's grab searches 64 tiles around a point and gives up after
 # ~30 s; Martin: "raise the radius to 128 for hand grabbing, and give it 2 mins of grab time". The app gets there
@@ -228,6 +233,8 @@ def describe(step: dict) -> str:
         return f"lay out {len(step.get('entities') or [])} buildings as a plan and build them"
     if d == "supply":
         return f"feed block {step.get('name')} at {step.get('x')},{step.get('y')} from the bus"
+    if d == "fish":
+        return f"catch fish for {step.get('count') or FISH_DEFAULT} raw fish"
     if d in ("fetch", "craft", "mine"):
         return f"{d} {step.get('count', '')} {step.get('item') or step.get('recipe') or step.get('name')}"
     if d == "insert":
@@ -1150,6 +1157,9 @@ class Runner:
         if r.get("ok"):
             return r
         mine_chain = tuple(wanted) + ((item, count),)
+        if item == FISH_ITEM and not r.get("cancelled"):
+            # raw fish isn't crafted: what storage didn't have (the fetch above looked there first) is caught
+            return await self.catch_fish(count)
         if not grab:
             return await self._mall_wait_done(mine_chain, r)
         inv = await self.refresh_inventory()
@@ -1345,9 +1355,51 @@ class Runner:
             r = await self._mall_wait_done(((item, total),), r)
         return r
 
+    async def catch_fish(self, total: int) -> dict:
+        """Catch fish until the pocket holds `total` raw fish (FISH_EACH per fish): the mod's mine op walks to the
+        nearest fish within FISH_REACH tiles and catches it from the shore. Fails cleanly, saying so, when there are
+        no fish within reach (`unobtainable`: getting other items won't help)."""
+        have0 = have = (await self.refresh_inventory()).get(FISH_ITEM, 0)
+        if have >= total:
+            return {"ok": True, "msg": f"have {have} {FISH_ITEM}"}
+        r = {}
+        for _ in range(3):  # the mod stops at the fish it found nearby; a later round looks again from where it is
+            n = -(-(total - have) // FISH_EACH)
+            r = await self._act({"op": "mine", "name": FISH, "count": n}, timeout=max(300, 20 * n + 120))
+            have = (await self.refresh_inventory()).get(FISH_ITEM, 0)
+            if have >= total or not r.get("ok") or r.get("cancelled"):
+                break
+        got = have - have0
+        if have >= total:
+            return {"ok": True, "msg": f"caught {got} raw fish (have {have})", "got": got}
+        if r.get("cancelled"):
+            return r
+        msg = str(r.get("msg") or "")
+        if got > 0:
+            return {"ok": False, "msg": f"caught {got} raw fish, then ran out of fish within reach (have {have}, "
+                                        f"wanted {total})" + (f": {msg}" if msg else ""), "got": got}
+        if "nothing minable" in msg or not msg:
+            try:
+                pos = (await self.g.me()).get("position") or [0, 0]
+                at = f" of {fmt_xy([round(float(v)) for v in pos[:2]])}"
+            except Exception:  # noqa: BLE001
+                at = ""
+            return {"ok": False, "unobtainable": True,
+                    "msg": f"no fish within {FISH_REACH} tiles{at}: fishing needs water with fish in it nearby, so "
+                           f"raw fish has to come from storage or a trip to a lake"}
+        return {"ok": False, "msg": f"couldn't catch fish: {msg}"}
+
+    async def _do_fish(self, s):
+        """Catch fish until the serf carries `count` more raw fish than it does now."""
+        n = int(s.get("count") or FISH_DEFAULT)
+        have = (await self.refresh_inventory()).get(FISH_ITEM, 0)
+        return await self.catch_fish(have + max(1, n))
+
     async def _do_mine(self, s):
         # by the item it gives ("wood" is mined from trees, "raw-wood" too) or by the entity's name
         name = s.get("name") or s.get("item")
+        if name == FISH_ITEM:  # by the item: count = raw fish more (name=fish keeps the mod's meaning: fish to catch)
+            return await self._do_fish(s)
         item = "wood" if name == "raw-wood" else (name if name in MINEABLE else None)
         name = {"raw-wood": "tree"}.get(name, MINEABLE.get(name, name))
         n = int(s.get("count", 10))

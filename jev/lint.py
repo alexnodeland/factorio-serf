@@ -226,6 +226,9 @@ def lint(steps: list[dict], w: World, available: set[str] | None = None, recipes
                 removed.add((math.floor(float(s["x"])), math.floor(float(s["y"]))))
             elif d == "pick_marked":  # which things are marked is only known in game: just the arguments here
                 float(s["x"]), float(s["y"]), float(s.get("radius") or 16)
+            elif d == "fish":  # where fish are is only known in game: a count of raw fish, when given
+                if s.get("count") is not None and int(s["count"]) < 1:
+                    out.append(f"step {i + 1} fish: count is raw fish more to carry, at least 1")
             elif d == "merge_lanes" and isinstance(s.get("at"), (list, tuple)) and s.get("direction") in DIRS:
                 # the merged belt: its first tile, and straight on to `to` when that lies ahead on the same line
                 ax, ay = math.floor(float(s["at"][0])) + 0.5, math.floor(float(s["at"][1])) + 0.5

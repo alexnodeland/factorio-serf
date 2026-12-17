@@ -42,7 +42,7 @@ def lessons(limit: int = 40) -> list[str]:
 # and keeps every later planner off the tool (2026-10-23: four such lessons from one fixture bug turned the bus runs
 # away from tap and bus_in for hours). Those go to tool_complaints.jsonl, for whoever maintains the harness.
 OPS = ("tap", "bus_in", "bus", "connect", "route", "row", "merge_lanes", "ghosts", "block", "stamp", "design",
-       "upgrade", "clear", "power", "place", "insert", "fetch", "craft", "mine", "mine_at", "pick_marked", "purge",
+       "upgrade", "clear", "power", "place", "insert", "fetch", "craft", "mine", "mine_at", "pick_marked", "fish", "purge",
        "research", "configure", "launch", "move")
 _OPS_RE = "|".join(sorted(OPS, key=len, reverse=True))
 TOOL_COMPLAINT = re.compile(
