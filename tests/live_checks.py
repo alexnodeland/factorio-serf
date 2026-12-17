@@ -5,6 +5,12 @@ a clear spot of a copy of the crew-test stage and prints ok/FAIL like tests/test
     .venv/bin/python tests/live_checks.py                    # instance 60
     .venv/bin/python tests/live_checks.py --instance 61 --only escape,launch
 
+On a machine with only a Steam copy of Factorio, point the tooling at it and start from a fresh test map;
+`queue` and `abort` need nothing on the map, most other checks want crew-test's clear ground near spawn:
+    export FACTORIO_SERF_INSTALL=~/snap/steam/common/.local/share/Steam/steamapps/common/Factorio
+    .venv/bin/python scripts/instance.py newstage /tmp/serf-stage/test.zip
+    .venv/bin/python tests/live_checks.py --instance 61 --stage /tmp/serf-stage/test.zip --only queue,abort
+
 Checks: progress op numbers; a blueprint laid over an identical built copy plans no ghosts; an inserter-fed boiler
 isn't "low on fuel"; an action waiting in the queue gives up on its own, without cancelling the job ahead of it, and
 a job that runs too long is cancelled alone; a cancelled order (Runner.abort) stops at its next action; the escape
@@ -16,6 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
+import signal
 import sys
 import time
 from pathlib import Path
@@ -2433,14 +2440,433 @@ async def chk_capture(L: Live, state: dict):
           run.get("status") == "done" and run.get("minutes") == 2.1 and run.get("notes") == FakeOrder.notes, run)
 
 
+# ---------------------------------------------------------------------------- stage 2 try-outs: malls (serf:mall tags)
+MALL_TEXT = "serf:mall live check"
+
+
+async def _mall_strip(L: Live, x0: int, y0: int, length: int = 330):
+    """A clear concrete strip from x0 to x0 + length (17 tiles wide) far from everything else, charted so map tags
+    can go on it; every serf:mall tag left on the planet (by an earlier run of these checks) is removed first, since
+    the serf uses malls at any distance."""
+    await L.ev(f"""local s, f = game.surfaces.nauvis, game.forces.player
+for _, t in pairs(f.find_chart_tags(s)) do
+  if string.lower(t.text or ''):sub(1, 9) == 'serf:mall' then t.destroy() end
+end
+for x = {x0} - 32, {x0} + {length} + 32, 32 do s.request_to_generate_chunks({{ x, {y0} }}, 1) end
+s.force_generate_chunk_requests()
+local tiles = {{}}
+for x = {x0} - 6, {x0} + {length} do for y = {y0} - 8, {y0} + 8 do
+  tiles[#tiles + 1] = {{ name = 'refined-concrete', position = {{ x, y }} }}
+end end
+s.set_tiles(tiles)
+for _, e in pairs(s.find_entities_filtered {{ area = {{ {{ {x0} - 6, {y0} - 8 }}, {{ {x0} + {length}, {y0} + 8 }} }} }}) do
+  if e.type ~= 'character' then e.destroy() end
+end
+f.chart(s, {{ {{ {x0} - 40, {y0} - 40 }}, {{ {x0} + {length} + 40, {y0} + 40 }} }})
+return true""")
+
+
+async def _mall_fixture(L: Live, x0: int, y0: int, near: dict, mall: dict):
+    """On a strip from _mall_strip: an iron chest 20 tiles from the serf holding `near`, a serf:mall tag 300 tiles
+    off with an iron chest 4 tiles from it holding `mall`; the serf at x0, y0 with empty pockets."""
+    def ins(var, items):
+        return "\n".join(f"{var}.insert {{ name = '{i}', count = {n} }}" for i, n in items.items())
+    await L.ev(f"""local s, f = game.surfaces.nauvis, game.forces.player
+local near = s.create_entity {{ name = 'iron-chest', position = {{ {x0} + 20.5, {y0} + 0.5 }}, force = f }}
+{ins('near', near)}
+local mall = s.create_entity {{ name = 'iron-chest', position = {{ {x0} + 304.5, {y0} + 2.5 }}, force = f }}
+{ins('mall', mall)}
+local tag = f.add_chart_tag(s, {{ position = {{ {x0} + 300, {y0} }}, text = '{MALL_TEXT}' }})
+if not tag then error('the serf:mall tag could not be added (chunk not charted?)') end
+local c = storage.agents['serf'].char
+c.teleport({{ {x0} + 0.5, {y0} + 0.5 }}, s)
+c.get_main_inventory().clear()
+return true""")
+    await L.g.me()  # its planet, for the surface ops
+
+
+async def _mall_chests(L: Live, x0: int, y0: int, item: str) -> tuple[int, int]:
+    """(the near chest's count of item, the mall chest's count of item)."""
+    got = await L.ev(f"""local s = game.surfaces.nauvis
+local function n(x, y)
+  local c = s.find_entities_filtered {{ name = 'iron-chest', position = {{ x, y }}, radius = 0.6 }}[1]
+  return c and c.get_item_count('{item}') or -1
+end
+return {{ n({x0} + 20.5, {y0} + 0.5), n({x0} + 304.5, {y0} + 2.5) }}""")
+    return int(got[0]), int(got[1])
+
+
+async def _mall_cleanup(L: Live, x0: int, y0: int):
+    """Take the mall away again (its tag and both chests), so no later check finds a mall, and empty the pockets."""
+    await L.ev(f"""local s, f = game.surfaces.nauvis, game.forces.player
+for _, t in pairs(f.find_chart_tags(s)) do
+  if string.lower(t.text or ''):sub(1, 9) == 'serf:mall' then t.destroy() end
+end
+for _, e in pairs(s.find_entities_filtered {{ name = 'iron-chest', area = {{ {{ {x0}, {y0} - 8 }}, {{ {x0} + 330, {y0} + 8 }} }} }}) do
+  e.destroy()
+end
+storage.agents['serf'].char.get_main_inventory().clear()
+return true""")
+
+
+async def chk_mall_far(L: Live, state: dict):
+    """Stage 2 try-out: the serf 300 tiles from a tagged mall uses the mall before a chest 20 tiles away that holds
+    the same item."""
+    g = L.g
+    X0, Y0 = -3000, 4200
+    try:
+        await _mall_strip(L, X0, Y0)
+        await _mall_fixture(L, X0, Y0, {"inserter": 50}, {"inserter": 50})
+        recs: list[dict] = []
+        r = await Runner(g, recs.append).ensure("inserter", 10)
+        have = await L.ev("return storage.agents['serf'].char.get_item_count('inserter')")
+        near, mall = await _mall_chests(L, X0, Y0, "inserter")
+        malls = [x for x in recs if x.get("kind") == "malls"]
+        check("mallfar: 10 inserters come from the mall 300 tiles off, not the chest 20 tiles off",
+              r.get("ok") and have >= 10 and near == 50 and mall == 40 and malls
+              and malls[-1].get("got", {}).get("inserter", 0) >= 10,
+              (str(r.get("msg"))[:200], have, near, mall, malls[-1:]))
+    finally:
+        await _mall_cleanup(L, X0, Y0)
+
+
+async def chk_mall_part(L: Live, state: dict):
+    """Stage 2 try-out: the mall holds 4 of the 10 inserters asked for; it takes those 4, and the other 6 come the
+    usual way (the chest near where the serf was)."""
+    g = L.g
+    X0, Y0 = -3000, 4300
+    try:
+        await _mall_strip(L, X0, Y0)
+        await _mall_fixture(L, X0, Y0, {"inserter": 50}, {"inserter": 4})
+        r = await Runner(g).ensure("inserter", 10)
+        have = await L.ev("return storage.agents['serf'].char.get_item_count('inserter')")
+        near, mall = await _mall_chests(L, X0, Y0, "inserter")
+        check("mallpart: the mall's 4 inserters are taken, and the other 6 come from the chest near the work",
+              r.get("ok") and have >= 10 and mall == 0 and near == 44, (str(r.get("msg"))[:200], have, near, mall))
+    finally:
+        await _mall_cleanup(L, X0, Y0)
+
+
+async def chk_mall_planner(L: Live, state: dict):
+    """Stage 2 try-out: an order's text for the planner names the mall (where its tag is) and what it holds, even
+    when the order is 300 tiles from it. The planner call is stubbed: no model is asked."""
+    import os
+    import tempfile
+    from jev.actor import Actor, Order
+    g = L.g
+    X0, Y0 = -3000, 4400
+
+    class Asked(Exception):
+        pass
+    old = os.environ.get("FACTORIO_SERF_CONFIG")
+    os.environ["FACTORIO_SERF_CONFIG"] = tempfile.mkdtemp(prefix="serf-config-")  # no one's own serf profiles
+    try:
+        await _mall_strip(L, X0, Y0)
+        await _mall_fixture(L, X0, Y0, {"iron-plate": 50}, {"iron-gear-wheel": 100, "inserter": 12})
+        a = Actor(g, None, Path(tempfile.mkdtemp(prefix="mallplanner-")), "serf", think=False)
+        got: list[str] = []
+
+        async def ask(o, text, *args, **kw):
+            got.append(text)
+            raise Asked()
+
+        async def say(*args, **kw):
+            return None
+        a._ask_plan, a.say = ask, say
+        order = "build 10 inserters here"
+        o = Order(1, order, "tester", "plan", [(X0 + 5.0, Y0 + 5.0)])
+        try:
+            await asyncio.wait_for(a._planned(o, f"tester's order: {order}"), 120)
+        except Asked:
+            pass
+        text = got[0] if got else ""
+        tail = text[text.lower().find("malls ("):][:600] if "malls (" in text.lower() else text[-600:]
+        check("mallplanner: the planner is asked, and its order text names the mall at its tag's [gps]",
+              bool(text) and "mall" in text.lower() and f"[gps={X0 + 300},{Y0}]" in text, tail)
+        check("mallplanner: ... and what the mall holds (100 iron-gear-wheel, 12 inserter)",
+              "100 iron-gear-wheel" in text and "12 inserter" in text, tail)
+    finally:
+        if old is None:
+            os.environ.pop("FACTORIO_SERF_CONFIG", None)
+        else:
+            os.environ["FACTORIO_SERF_CONFIG"] = old
+        await _mall_cleanup(L, X0, Y0)
+
+
+async def _mall_wait_case(L: Live, x0: int, y0: int, recipe: str) -> dict:
+    """One mallwait case on its own strip: a serf:mall tag with an unpowered (so empty, and never making anything)
+    assembler 10 tiles from the serf that has `recipe` set, a patch of stone 5 tiles from the serf, and no stone or
+    stone furnace anywhere else near. Then a fresh Runner (no earlier wait remembered) is asked for 1 stone furnace,
+    which can only come from mining stone. Returns what was said, the actions (with times), the log records, the
+    result, the pockets and how long it took."""
+    g = L.g
+    await _mall_strip(L, x0, y0, 60)
+    await L.ev(f"""local s, f = game.surfaces.nauvis, game.forces.player
+local m = s.create_entity {{ name = 'assembling-machine-1', position = {{ {x0} + 10.5, {y0} + 0.5 }}, force = f,
+  recipe = '{recipe}' }}
+if not m then error('no assembler') end
+for dx = 0, 2 do for dy = 0, 2 do
+  s.create_entity {{ name = 'stone', position = {{ {x0} + 4.5 + dx, {y0} + 4.5 + dy }}, amount = 200 }}
+end end
+local tag = f.add_chart_tag(s, {{ position = {{ {x0} + 8, {y0} }}, text = '{MALL_TEXT}' }})
+if not tag then error('the serf:mall tag could not be added (chunk not charted?)') end
+local c = storage.agents['serf'].char
+c.teleport({{ {x0} + 0.5, {y0} + 0.5 }}, s)
+c.get_main_inventory().clear()
+return true""")
+    await g.me()  # its planet, for the surface ops
+    said: list[tuple[float, str]] = []
+    acts: list[tuple[float, str]] = []
+    recs: list[dict] = []
+    rn = Runner(g, recs.append)
+    rn.recipes = (await g.call("recipes", agent=g.name, detail=True)).get("recipes") or {}
+    act0 = rn._act
+
+    async def act(action, *a, **kw):
+        acts.append((time.time(), str(action.get("op"))))
+        return await act0(action, *a, **kw)
+    rn._act = act
+    say0 = g.say
+
+    async def say(text):
+        said.append((time.time(), str(text)))
+        return await say0(text)
+    g.say = say
+    try:
+        t0 = time.time()
+        r = await rn.ensure("stone-furnace", 1)
+        secs = time.time() - t0
+    finally:
+        g.say = say0
+    inv = (await g.me()).get("inventory") or {}
+    stone = await L.ev(f"""local n = 0
+for _, e in pairs(game.surfaces.nauvis.find_entities_filtered {{ name = 'stone', area = {{ {{ {x0} + 4, {y0} + 4 }}, {{ {x0} + 8, {y0} + 8 }} }} }}) do
+  n = n + e.amount
+end
+return n""")
+    return {"said": said, "acts": acts, "recs": recs, "r": r, "inv": inv, "secs": secs, "stone": int(stone or 0)}
+
+
+async def _mall_wait_cleanup(L: Live, x0: int, y0: int):
+    """Take the case's mall away again (its tag, the assembler, the stone left) and empty the pockets."""
+    await L.ev(f"""local s, f = game.surfaces.nauvis, game.forces.player
+for _, t in pairs(f.find_chart_tags(s)) do
+  if string.lower(t.text or ''):sub(1, 9) == 'serf:mall' then t.destroy() end
+end
+for _, e in pairs(s.find_entities_filtered {{ area = {{ {{ {x0} - 6, {y0} - 8 }}, {{ {x0} + 60, {y0} + 8 }} }} }}) do
+  if e.type ~= 'character' then e.destroy() end
+end
+storage.agents['serf'].char.get_main_inventory().clear()
+return true""")
+
+
+async def chk_mall_wait(L: Live, state: dict):
+    """Stage 2 try-out: the mall wait. A mall that doesn't make stone furnaces gives no wait: the serf mines the
+    stone at once. A mall whose assembler makes stone furnaces but is out of them (unpowered, empty): the serf says
+    it's waiting there, waits its 3 minutes, says the wait ran out and that it's mining, then mines. Takes about
+    4 minutes (the wait is real time in game)."""
+    from jev.steps import MALL_WAIT
+    X0 = -3000
+    # 1. a mall that makes something else: no wait, no words about one
+    try:
+        c = await _mall_wait_case(L, X0, 4600, "iron-gear-wheel")
+    finally:
+        await _mall_wait_cleanup(L, X0, 4600)
+    waits = [t for _, t in c["said"] if "at the mall" in t]
+    mined = [op for _, op in c["acts"] if op == "mine"]
+    check("mallwait: a mall that doesn't make stone furnaces gives no wait: the serf mines the stone straight away",
+          c["r"].get("ok") and c["inv"].get("stone-furnace", 0) >= 1 and not waits and mined
+          and not [x for x in c["recs"] if x.get("kind") == "mall_wait"] and c["secs"] < 90 and c["stone"] < 1800,
+          (str(c["r"].get("msg"))[:200], c["inv"].get("stone-furnace"), waits, mined, round(c["secs"]), c["stone"]))
+    # 2. a mall that makes stone furnaces but has none: wait (and say so), then mine (and say so)
+    try:
+        c = await _mall_wait_case(L, X0, 4500, "stone-furnace")
+    finally:
+        await _mall_wait_cleanup(L, X0, 4500)
+    said = c["said"]
+    first = next(((t, s) for t, s in said if s.startswith("Waiting at the mall")), None)
+    after = next(((t, s) for t, s in said if s.startswith("Waited ")), None)
+    gps = f"[gps={X0 + 8},4500]"
+    check("mallwait: the serf says it's waiting at the mall that makes stone furnaces, and that it'll mine after",
+          bool(first) and gps in first[1] and "stone-furnace" in first[1] and "mine" in first[1],
+          [s for _, s in said])
+    waited = [x for x in c["recs"] if x.get("kind") == "mall_wait"]
+    check(f"mallwait: it waits there the whole {MALL_WAIT // 60} min, gets nothing, and says it's mining instead",
+          bool(first and after) and after[0] - first[0] >= MALL_WAIT - 5 and "mining" in after[1]
+          and "nothing" in after[1] and waited and waited[-1].get("ok") is False
+          and waited[-1].get("item") == "stone-furnace",
+          ([s for _, s in said], waited[-1:]))
+    mines = [t for t, op in c["acts"] if op == "mine"]
+    check("mallwait: ... then mines the stone and has its stone furnace",
+          bool(after) and mines and min(mines) >= after[0] and c["stone"] < 1800 and c["r"].get("ok")
+          and c["inv"].get("stone-furnace", 0) >= 1,
+          (str(c["r"].get("msg"))[:200], c["inv"].get("stone-furnace"), c["stone"], mines[:3],
+           after and after[0]))
+
+
+# ---------------------------------------------------------------------- stages 4 and 7 try-outs: grabbing off belts
+class _Calls:
+    """Count the serf app's game calls (each queued action by its op) while it's active; the poll loop isn't one."""
+
+    def __init__(self, g: Game):
+        self.g, self.ops = g, []
+
+    def __enter__(self):
+        call0 = self.g.call
+
+        async def call(op, *a, **kw):
+            if op == "act":
+                self.ops += [str(x.get("op")) for x in kw.get("actions") or []]
+            elif op != "poll":
+                self.ops.append(str(op))
+            return await call0(op, *a, **kw)
+        self.g.call = call
+        return self
+
+    def __exit__(self, *exc):
+        vars(self.g).pop("call", None)
+
+    def n(self, *ops) -> int:
+        return sum(1 for o in self.ops if o in ops) if ops else len(self.ops)
+
+
+async def _belt_fixture(L: Live, x0: int, y0: int, at: int, n: int, item: str) -> int:
+    """On a strip from _mall_strip (no malls, nothing else on it): n transport belts in a row east from at tiles off
+    the serf, each lane filled with item, and the serf at x0, y0 with empty pockets. Returns how many items the belts
+    carry. The belts run west, toward the serf, so the items gather at the end nearest it, like the end of a fed line.
+    (Running east, they drain away from the belt belt_search first names, and later grabs aimed there find nothing
+    within the op's 64 tiles: a stranded dead-end belt, not a fed one.)"""
+    got = await L.ev(f"""local s, f = game.surfaces.nauvis, game.forces.player
+for i = 0, {n} - 1 do
+  local b = s.create_entity {{ name = 'transport-belt', position = {{ {x0} + {at} + i + 0.5, {y0} + 0.5 }},
+    direction = defines.direction.west, force = f }}
+  if not b then error('no belt') end
+  for li = 1, 2 do
+    local line = b.get_transport_line(li)
+    for k = 0, 3 do
+      local ok, put = pcall(line.insert_at, k * 0.25 + 0.125, '{item}')
+      if not (ok and put) then pcall(line.insert_at_back, '{item}') end
+    end
+  end
+end
+local c = storage.agents['serf'].char
+c.teleport({{ {x0} + 0.5, {y0} + 0.5 }}, s)
+c.get_main_inventory().clear()
+local n = 0
+for _, b in pairs(s.find_entities_filtered {{ name = 'transport-belt', area = {{ {{ {x0}, {y0} - 8 }}, {{ {x0} + 330, {y0} + 8 }} }} }}) do
+  for li = 1, 2 do n = n + b.get_transport_line(li).get_item_count('{item}') end
+end
+return n""")
+    await L.g.me()  # its planet, for the surface ops
+    return int(got or 0)
+
+
+async def _belt_state(L: Live, x0: int, y0: int, item: str) -> tuple[int, int, float]:
+    """(how many belts are on the strip, how many item they carry, how far east of x0 the serf stands)."""
+    got = await L.ev(f"""local s = game.surfaces.nauvis
+local belts, n = 0, 0
+for _, b in pairs(s.find_entities_filtered {{ name = 'transport-belt', area = {{ {{ {x0}, {y0} - 8 }}, {{ {x0} + 330, {y0} + 8 }} }} }}) do
+  belts = belts + 1
+  for li = 1, 2 do n = n + b.get_transport_line(li).get_item_count('{item}') end
+end
+return {{ belts, n, storage.agents['serf'].char.position.x - {x0} }}""")
+    return int(got[0]), int(got[1]), float(got[2])
+
+
+async def _belt_cleanup(L: Live, x0: int, y0: int):
+    """Take the belts away again and empty the pockets."""
+    await L.ev(f"""local s = game.surfaces.nauvis
+for _, e in pairs(s.find_entities_filtered {{ area = {{ {{ {x0} - 6, {y0} - 8 }}, {{ {x0} + 330, {y0} + 8 }} }} }}) do
+  if e.type ~= 'character' then e.destroy() end
+end
+storage.agents['serf'].char.get_main_inventory().clear()
+return true""")
+
+
+async def chk_belt_far(L: Live, state: dict):
+    """Stages 4 and 7 try-out: no chest or mall holds iron plates, and a belt about 100 tiles from the serf carries
+    them (80, gathered at its near end). The serf finds it with one belt_search (the mod op) and walks over and grabs 20, in a grab call or two and a
+    few game calls in all, not a ring of searches. The belts stay where they were."""
+    g = L.g
+    X0, Y0 = -3000, 4800
+    want = 20
+    try:
+        await _mall_strip(L, X0, Y0, 140)  # (also takes away any serf:mall tag)
+        total = await _belt_fixture(L, X0, Y0, 100, 10, "iron-plate")
+        if total < want + 10:
+            check("beltfar: the fixture's belts carry enough iron plates", False, total)
+            return
+        rn = Runner(g)
+        rn.recipes = (await g.call("recipes", agent=g.name, detail=True)).get("recipes") or {}  # as the app has them
+        t0 = time.monotonic()
+        with _Calls(g) as c:
+            r = await rn.ensure("iron-plate", want)
+        secs = time.monotonic() - t0
+        have = await L.ev("return storage.agents['serf'].char.get_item_count('iron-plate')")
+        belts, left, at = await _belt_state(L, X0, Y0, "iron-plate")
+        searches, grabs = c.n("belt_search"), c.n("grab")
+        print(f"     beltfar: {c.n()} game calls in {secs:.0f}s: {' '.join(c.ops)}", flush=True)
+        check(f"beltfar: {want} iron plates are grabbed off the belt 100 tiles off (the serf walked to it)",
+              r.get("ok") and have >= want and total - left == have and at > 85,
+              (str(r.get("msg"))[:200], have, total, left, round(at, 1)))
+        check("beltfar: ... found with belt_search, in a grab call or two",
+              searches == 1 and 1 <= grabs <= 2, (searches, grabs, c.ops))
+        check("beltfar: ... and a few game calls in all, in moments",
+              c.n() <= 15 and secs < 60, (c.n(), round(secs), c.ops))  # 11 on 2026-12-17
+        check("beltfar: the belts are all still there", belts == 10, belts)
+    finally:
+        await _belt_cleanup(L, X0, Y0)
+
+
+async def chk_belt_none(L: Live, state: dict):
+    """Stages 4 and 7 try-out: no chest, mall or belt has an inserter or anything it's made from (a belt nearby carries
+    stone bricks only). Asked for one, the serf looks once with belt_search for it and everything it's made from,
+    grabs nowhere (stage 4 made 255 grab calls for one inserter), and gives up in moments, leaving the bricks be."""
+    g = L.g
+    X0, Y0 = -3000, 4900
+    try:
+        await _mall_strip(L, X0, Y0, 60)  # (also takes away any serf:mall tag)
+        total = await _belt_fixture(L, X0, Y0, 30, 6, "stone-brick")
+        # a fresh map hasn't researched inserters: let the force craft them, so the serf looks through what they're
+        # made from (the chain that cost stage 4 its 255 grab calls)
+        await L.ev("""local r = game.forces.player.recipes
+for _, n in pairs { 'inserter', 'electronic-circuit', 'copper-cable', 'iron-gear-wheel' } do r[n].enabled = true end
+return true""")
+        rn = Runner(g)
+        rn.recipes = (await g.call("recipes", agent=g.name, detail=True)).get("recipes") or {}  # as the app has them
+        t0 = time.monotonic()
+        with _Calls(g) as c:
+            r = await rn.ensure("inserter", 1)
+        secs = time.monotonic() - t0
+        have = await L.ev("return storage.agents['serf'].char.get_item_count('inserter')")
+        belts, left, at = await _belt_state(L, X0, Y0, "stone-brick")
+        searches, grabs = c.n("belt_search"), c.n("grab")
+        print(f"     beltnone: {c.n()} game calls in {secs:.0f}s: {' '.join(c.ops)}", flush=True)
+        check("beltnone: with nothing to make an inserter from, it fails and has none",
+              not r.get("ok") and have == 0, (str(r.get("msg"))[:200], have))
+        check("beltnone: ... after one belt_search and no grab call",
+              searches == 1 and grabs == 0, (searches, grabs, c.ops))
+        # stage 7's measure is the belt lookups and grabs (#896: 255 grabs for one inserter; its offline bound 16).
+        # The rest are the usual fetch and inventory reads down the inserter's ingredients (77 on 2026-12-17); a
+        # return of the ring (17 grabs per item, six items) would go far past 150.
+        check("beltnone: ... and only a few game calls, in moments",
+              searches + grabs <= 16 and c.n() <= 150 and secs < 60, (c.n(), round(secs), c.ops))
+        check("beltnone: the stone bricks on the belt nearby are left be",
+              belts == 6 and left == total and total > 0 and at < 5, (belts, total, left, round(at, 1)))
+    finally:
+        await _belt_cleanup(L, X0, Y0)
+
+
 CHECKS = {"mod041": chk_mod041, "escaperock": chk_escape_rocks, "progress": chk_progress, "ghosts": chk_ghost_dedup, "boilers": chk_boilers, "queue": chk_queue,
-          "abort": chk_abort, "escape": chk_escape, "launch": chk_launch, "pocket": chk_full_pocket, "orphan": chk_orphan, "stall": chk_craft_stall, "positional": chk_positional, "contents": chk_mine_contents, "routewhy": chk_route_why, "detour": chk_route_detour, "routepocket": chk_route_pocket, "fetchfar": chk_fetch_far, "ugpair": chk_ug_pair, "fluidmix": chk_fluid_mix, "treeclear": chk_tree_clear, "waitresearch": chk_wait_research, "fluidports": chk_fluid_ports, "fluidports2": chk_fluid_ports2, "longcraft": chk_long_craft, "rate": chk_rate, "chunks": chk_chunks, "bus": chk_bus, "rowext": chk_row_extend, "busadopt": chk_bus_adopt, "porttaken": chk_fluid_port_taken, "beltend": chk_belt_end, "blockpipe": chk_block_pipe, "clearguard": chk_clear_guard, "clearworking": chk_clear_working, "pipegap": chk_pipe_gap, "auditlacks": chk_audit_lacks, "endref": chk_end_ref, "splitstart": chk_split_start, "powerbig": chk_power_big, "oreleft": chk_ore_left, "busfeed": chk_bus_feed, "tapopp": chk_tap_opposite, "pipes": chk_fluid_trace, "longpipe": chk_long_pipe, "supply": chk_supply, "supplyfar": chk_supply_far, "supplysilo": chk_supply_silo, "supplylines": chk_supply_lines, "supplylds": chk_supply_lds, "supplywalled": chk_supply_walled, "leavejoin": chk_leave_join, "capture": chk_capture, "hop": chk_hop, "learn": chk_learn, "storagefilter": chk_storage_filter, "board": chk_board, "tags": chk_tags, "sweep": chk_sweep, "request": chk_request, "requestwalk": chk_request_walk, "stockbots": chk_stock_bots, "fetchplanet": chk_fetch_planet, "wood": chk_wood, "escapemach": chk_escape_machines, "drillore": chk_drill_ore}
+          "abort": chk_abort, "escape": chk_escape, "launch": chk_launch, "pocket": chk_full_pocket, "orphan": chk_orphan, "stall": chk_craft_stall, "positional": chk_positional, "contents": chk_mine_contents, "routewhy": chk_route_why, "detour": chk_route_detour, "routepocket": chk_route_pocket, "fetchfar": chk_fetch_far, "ugpair": chk_ug_pair, "fluidmix": chk_fluid_mix, "treeclear": chk_tree_clear, "waitresearch": chk_wait_research, "fluidports": chk_fluid_ports, "fluidports2": chk_fluid_ports2, "longcraft": chk_long_craft, "rate": chk_rate, "chunks": chk_chunks, "bus": chk_bus, "rowext": chk_row_extend, "busadopt": chk_bus_adopt, "porttaken": chk_fluid_port_taken, "beltend": chk_belt_end, "blockpipe": chk_block_pipe, "clearguard": chk_clear_guard, "clearworking": chk_clear_working, "pipegap": chk_pipe_gap, "auditlacks": chk_audit_lacks, "endref": chk_end_ref, "splitstart": chk_split_start, "powerbig": chk_power_big, "oreleft": chk_ore_left, "busfeed": chk_bus_feed, "tapopp": chk_tap_opposite, "pipes": chk_fluid_trace, "longpipe": chk_long_pipe, "supply": chk_supply, "supplyfar": chk_supply_far, "supplysilo": chk_supply_silo, "supplylines": chk_supply_lines, "supplylds": chk_supply_lds, "supplywalled": chk_supply_walled, "leavejoin": chk_leave_join, "capture": chk_capture, "hop": chk_hop, "learn": chk_learn, "storagefilter": chk_storage_filter, "board": chk_board, "tags": chk_tags, "sweep": chk_sweep, "request": chk_request, "requestwalk": chk_request_walk, "stockbots": chk_stock_bots, "fetchplanet": chk_fetch_planet, "wood": chk_wood, "escapemach": chk_escape_machines, "drillore": chk_drill_ore, "mallfar": chk_mall_far, "mallpart": chk_mall_part, "mallplanner": chk_mall_planner, "mallwait": chk_mall_wait, "beltfar": chk_belt_far, "beltnone": chk_belt_none}
 
 
 async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--instance", type=int, default=60, help="test server id, 60-69")
-    ap.add_argument("--stage", default="crew-test")
+    ap.add_argument("--stage", default="crew-test",
+                    help="save name in the install's saves/ (no .zip), or a path, e.g. one from "
+                         "`scripts/instance.py newstage <path>`")
     ap.add_argument("--only", help="comma list of checks: " + ",".join(CHECKS))
     a = ap.parse_args()
     if not 60 <= a.instance <= 69:
@@ -2448,7 +2874,21 @@ async def main() -> int:
     only = a.only.split(",") if a.only else list(CHECKS)
     inst = Instance(a.instance, a.stage)
     print(f"starting instance {a.instance} on a copy of {a.stage}", flush=True)
-    await asyncio.to_thread(inst.start, 300)
+    # The server runs in its own session, so a SIGTERM (a `timeout`) or SIGHUP here would leave it running: turn them
+    # into a cancel of this run, which stops the server on the way out.
+    loop, me = asyncio.get_running_loop(), asyncio.current_task()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        loop.add_signal_handler(sig, me.cancel)
+    starting = asyncio.ensure_future(asyncio.to_thread(inst.start, 300))
+    try:
+        await asyncio.shield(starting)
+    except asyncio.CancelledError:  # the start thread can't be interrupted: let it finish, then stop what it started
+        try:
+            await starting
+        except BaseException:  # noqa: BLE001 (a failed start stops its own server)
+            pass
+        await asyncio.to_thread(inst.stop)
+        raise
     g = None
     state: dict = {}
     try:
@@ -2473,4 +2913,8 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    try:
+        sys.exit(asyncio.run(main()))
+    except asyncio.CancelledError:
+        print("\nstopped by a signal; the test server was stopped", flush=True)
+        sys.exit(1)

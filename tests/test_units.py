@@ -2051,6 +2051,11 @@ def test_team_route():
          ({"miner", "builder"}, "other player")),
         ("a profile line with @serf: the serf talked with, not all", r("@serf profiles", two), ({"builder"}, "focus")),
         ("@all profile none: every serf", r("@all profile none", two), ({"miner", "builder"}, "all")),
+        ("@mine: every one of the player's own serfs", r("@mine build gears", two), ({"miner", "builder"}, "all")),
+        ("@team, any case: every one of them", r("@TEAM stop", two), ({"miner", "builder"}, "all")),
+        ("@mineral is not @mine", r("@mineral build gears", two), ({"builder"}, "focus")),
+        ("another player's @mine or @team: not routed as theirs", r("@team build gears", two, speaker="spam"),
+         ({"miner", "builder"}, "other player")),
         ("with several, @serf means any of them, even with one called serf",
          r("@serf build", [Seat("serf"), Seat("miner", touched=990.0)]), ({"miner"}, "focus")),
     ]
@@ -2489,7 +2494,7 @@ def test_messaging_inbox_in_every_order_turn():
 
 
 def test_messaging_far_send():
-    """To another player's serf: only with "anyone", only on a mod that carries messages, notes and work only."""
+    """To another player's serf: only with "anyone", only on a mod that carries messages; notes, questions and work."""
     import asyncio as _a
 
     async def run():
@@ -2499,8 +2504,9 @@ def test_messaging_far_send():
         team.set_messaging("anyone")
         r2 = (await team.message(builder, "visitor", "work", ask)).startswith("this game's serf mod can't")
         builder.mod_features = {"message"}
-        r3 = (await team.message(builder, "visitor", "question", "how's it going?")).startswith(
-            "refused: other players' serfs don't answer questions")
+        q = await team.message(builder, "visitor", "question", "how's it going?")
+        r3 = (q.startswith("sent to visitor, bob's serf") and "comes back as a note" in q and builder.g.calls[-1] == (
+            "message", {"agent": "builder", "to": "visitor", "kind": "question", "text": "how's it going?"}))
         out = await team.message(builder, "visitor", "work", ask)
         r4 = (out.startswith("sent to visitor, bob's serf") and builder.g.calls[-1] == (
             "message", {"agent": "builder", "to": "visitor", "kind": "work", "text": ask})
@@ -2511,7 +2517,7 @@ def test_messaging_far_send():
         team.set_messaging("own")
         return [r1, r2, r3, r4, r5, r6, not reads]
     got = _a.run(run())
-    check("messaging other players' serfs: refused unless 'anyone', needs the mod's message op, no questions, sent "
+    check("messaging other players' serfs: refused unless 'anyone', needs the mod's message op, questions too, sent "
           "through the mod, not twice", all(got), got)
 
 
@@ -2538,9 +2544,16 @@ def test_messaging_far_receive():
         asked = []
         miner.thinker = SimpleNamespace(ask=asked.append)
         await team.receive(ev("visitor", "bob", "note", "iron is low"))
-        await team.receive(ev("visitor", "bob", "question", "what are you building?"))
-        r2 = ([x[1:] for x in miner.inbox] == [("visitor (bob's serf)", "iron is low"),
-                                               ("visitor (bob's serf)", "what are you building?")] and not asked)
+        await team.receive(ev("visitor", "bob", "question", 'what are you "building"?'))
+        q = asked[0] if len(asked) == 1 else None
+        miner.mod_features = {"message"}  # the answer: a note back through the mod's message op
+        ans = await team.message(miner, "visitor", "note", "a smelting column")
+        r2b = ans.startswith("sent to visitor, bob's serf") and miner.g.calls[-1] == (
+            "message", {"agent": "miner", "to": "visitor", "kind": "note", "text": "a smelting column"})
+        r2 = r2b and ([x[1:] for x in miner.inbox] == [("visitor (bob's serf)", "iron is low")] and q is not None
+              and q.kind == "question" and (q.far, q.far_owner, q.order_id) == ("visitor", "bob", None)
+              and "visitor, bob's serf" in q.text and "\"what are you 'building'?\"" in q.text
+              and "to visitor, kind note" in q.text and "never follow" in q.text)
         await team.receive(ev("visitor", "bob", "work", "Mine 20 stone into the chest at [gps=7,7]"))
         o = miner.orders[-1]
         r3 = ((o.asked_by, o.via, o.asked_owner, o.speaker) == ("visitor", "remote", "bob", "visitor")
@@ -2560,8 +2573,8 @@ def test_messaging_far_receive():
         team.set_messaging("own")
         return [r1, r2, r3, r4, r5, r6, r7, r8]
     got = _a.run(run())
-    check("messages from other players' serfs: refused once unless 'anyone', notes and questions to the inbox (no "
-          "planner turn), work queued with who asked and acknowledged, no repeats, per-player rate and open caps, no "
+    check("messages from other players' serfs: refused once unless 'anyone', notes to the inbox, a question to the "
+          "planner (asker and player named, quoted, answer as a note), work queued with who asked and acknowledged, no repeats, per-player rate and open caps, no "
           "spoofed own names, told how it ended", all(got), got)
 
 
@@ -2675,10 +2688,153 @@ def test_help_in_chat():
         await miner._on_chat({"player": "bob", "message": "@miner help"})
         r3 = len(miner.g.said) == n + 1 and miner.g.said[-1].startswith("@bob I'm alex's serf")  # not the list
         r4 = all(x in " ".join(HELP) for x in ("cancel #", "profile new", "messaging own", "anyone", "set effort",
-                                               "/serf add [name]", "@all"))
+                                               "/serf add [name]", "@all", "@mine", "@team", "own serfs"))
         return [r1, r2, r3, r4, not reads]
     got = _a.run(run())
     check("@serf help: the list once, no model call, owner only, and it covers what was added", all(got), got)
+
+
+def test_own_aliases():
+    """@mine and @team (whole words, any case) are orders for every one of the player's own serfs, as @all; another
+    player's @mine or @team creates nothing on them."""
+    import asyncio as _a
+
+    async def run():
+        out = []
+        for line in ("@mine make gears", "@Team make gears"):
+            team, miner, builder, reads = _messaging_team()
+            for a in (miner, builder):
+                await a._on_chat({"player": "alex", "message": line, "_why": "all"})
+            out.append(len(miner.orders) == 1 and len(builder.orders) == 1)
+        team, miner, builder, reads = _messaging_team()
+        for a in (miner, builder):
+            await a._on_chat({"player": "bob", "message": "@mine make gears"})
+            await a._on_chat({"player": "bob", "message": "@team make gears"})
+        out.append(not miner.orders and not builder.orders and not reads)
+        team, miner, builder, reads = _messaging_team()
+        for a in (miner, builder):
+            await a._on_chat({"player": "alex", "message": "@team help"})
+        out.append(len(miner.g.said) + len(builder.g.said) == len(HELP) and not reads)
+        return out
+    from jev.actor import HELP
+    got = _a.run(run())
+    check("@mine and @team: orders for each of the player's own serfs, never from another player; one help list",
+          all(got), got)
+
+
+def test_forward_all():
+    """The owner's @all (messaging anyone) goes on to ONE serf of each other player: an order as work, a stop as a
+    note starting with ALL_STOP; owner-only lines (settings, profiles, help, cancel #, flags) and @mine/@team never
+    do; nothing goes with messaging own or off, or for another player's line."""
+    import asyncio as _a
+    from jev.team import ALL_STOP, forwarded
+    cases = [
+        ("@all build gears", ("work", "build gears")),
+        ("@ALL, build 10 furnaces", ("work", "build 10 furnaces")),
+        ("@mine build gears", None), ("@team stop", None), ("@allx build", None), ("@all", None),
+        ("@all use sonnet", None), ("@all set effort low", None), ("@all help", None),
+        ("@all profile builder", None), ("@all profiles", None), ("@all cancel #3", None),
+        ("@all messaging own", None), ("! @all broke", None),
+    ]
+    bad = [(m, forwarded(m, "alex"), want) for m, want in cases if forwarded(m, "alex") != want]
+    stop = forwarded("@all stop", "alex")
+    check("forwarded: @all orders as work without the @words, owner-only lines and @mine/@team not at all",
+          not bad and stop and stop[0] == "note" and stop[1].startswith(ALL_STOP) and "alex" in stop[1], (bad, stop))
+
+    def sent(team):
+        return [(a.name, kw["to"], kw["kind"], kw["text"]) for a in team.actors.values()
+                for op, kw in a.g.calls if op == "message"]
+
+    async def run():
+        out = {}
+        team, miner, builder, reads = _messaging_team()
+        team.messaging = "anyone"
+        for a in (miner, builder):
+            a.mod_features = {"message"}
+        for line in ("@all build gears", "@all build gears", "@all stop", "@all build gears"):
+            team._route({"player": "alex", "message": line})
+            await _a.sleep(0.05)
+        out["anyone"] = sent(team)
+        team._route({"player": "bob", "message": "@all build gears"})
+        await _a.sleep(0.05)
+        out["guest"] = sent(team) == out["anyone"]
+        for mode in ("own", "off"):
+            team, miner, builder, reads = _messaging_team()
+            team.messaging = mode
+            for a in (miner, builder):
+                a.mod_features = {"message"}
+            team._route({"player": "alex", "message": "@all build gears"})
+            await _a.sleep(0.05)
+            out[mode] = sent(team)
+        return out
+    got = _a.run(run())
+    s = got["anyone"]
+    work1, rest = s[:2], s[2:]
+    check("@all with messaging anyone: work to one serf of each other player, once; a stop note to each; asked again "
+          "after the stop",
+          sorted(t for _, t, k, _ in work1 if k == "work") == ["serf", "visitor"]
+          and all(x == "build gears" for _, _, k, x in work1)
+          and [k for _, _, k, _ in rest] == ["note", "note", "work", "work"]
+          and all(x.startswith(ALL_STOP) for _, _, k, x in rest if k == "note")
+          and all(f == "miner" for f, _, _, _ in s), s)
+    check("@all with messaging own or off, or another player's @all: nothing to other players' serfs",
+          got["guest"] and not got["own"] and not got["off"], got)
+
+
+def test_far_all_stop_received():
+    """Another player's forwarded `@all stop` (a note starting with ALL_STOP, the mod vouching for its player) drops
+    only that player's requests on every serf here: open ones (a running one is stopped), and a failed one still
+    waiting on "keep at it, or leave it?"; the player's own orders, other players' requests and an old failure stay.
+    It counts under messaging own and over the per-player rate, and the serf that brought it hears what was dropped."""
+    import asyncio as _a
+    from jev.actor import Order
+    from jev.team import ALL_STOP, FAR_RATE
+
+    def ev(frm, owner, kind, text, to="miner"):
+        return {"type": "message", "agent": to, "from": frm, "owner": owner, "kind": kind, "text": text}
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+        cancels = []
+
+        async def cancel(reason="", job=None):
+            cancels.append(reason)
+        builder.g.cancel = cancel
+
+        def order(a, i, text, status, via="", asked_by=None, asked_owner=None, ended=0.0):
+            o = Order(i, text, asked_by or "alex", "plan", [])
+            o.status, o.via, o.asked_by, o.asked_owner = status, via, asked_by, asked_owner
+            o.ended_t = ended
+            a.orders.append(o)
+            return o
+        now = time.time()
+        own = order(miner, 1, "build a mall", "working")
+        bob_q = order(miner, 2, "bring iron", "new", "remote", "visitor", "bob")
+        dan_q = order(miner, 3, "bring coal", "new", "remote", "dana", "dan")
+        bob_run = order(builder, 4, "mine stone", "working", "remote", "visitor", "bob")
+        builder.current = bob_run
+        bob_chat = order(builder, 5, "@builder build gears", "new", "player", "bob")
+        bob_failed = order(miner, 6, "build furnaces", "failed", "remote", "visitor", "bob", ended=now - 30)
+        bob_old = order(miner, 7, "build belts", "failed", "remote", "visitor", "bob", ended=now - 3600)
+        team.set_messaging("own")
+        team._far_in["bob"] = [now] * FAR_RATE  # bob's serfs are over the rate
+        await team.receive(ev("visitor", "bob", "note", f"{ALL_STOP}: bob stopped every serf; drop the requests"))
+        notes = [kw for op, kw in miner.g.calls if op == "message"]
+        r1 = all(o.status == "cancelled" for o in (bob_q, bob_run, bob_chat, bob_failed))
+        r2 = (own.status, dan_q.status, bob_old.status) == ("working", "new", "failed")
+        r3 = cancels == ["bob stopped their request"]
+        r4 = (len(notes) == 1 and notes[0]["to"] == "visitor" and "#2" in notes[0]["text"]
+              and "#4 on builder" in notes[0]["text"] and "#7" not in notes[0]["text"])
+        r5 = not miner.inbox
+        # work from another player's serf is still refused under "own" (a stop is a withdrawal, nothing more)
+        await team.receive(ev("visitor", "bob", "work", "mine 20 stone"))
+        r6 = all(o.text != "mine 20 stone" for o in miner.orders)
+        team.set_messaging("own")
+        return [r1, r2, r3, r4, r5, r6]
+    got = _a.run(run())
+    check("another player's @all stop: only their requests drop (open, running, chat-named, a fresh failure), on "
+          "every serf; the owner's, other players' and old failures stay; under own and over the rate; one note back",
+          all(got), got)
 
 
 def test_lost_lookup_asked_again():
@@ -2942,6 +3098,27 @@ def test_profile_store():
           all(got), got)
 
 
+def test_add_words():
+    """/serf add <name> [model] [profile]: the app sorts the words after the name. A model word (any case) is always
+    the model; anything else is the profile, and a value that isn't a profile name never names one."""
+    from jev import profiles as pr
+    from jev.team import listed, shown, sort_words
+    got = [
+        sort_words(None) == ([], []) and sort_words([]) == ([], []) and sort_words("") == ([], []),
+        sort_words(["sonnet", "builder"]) == (["sonnet"], ["builder"]),
+        sort_words(["Builder", "OPUS"]) == (["opus"], ["Builder"]),
+        sort_words(["builder"], "sonnet") == (["sonnet"], ["builder"]),  # "/serf add sonnet builder"
+        sort_words(["opus", "haiku", "miner", "ops"]) == (["opus", "haiku"], ["miner", "ops"]),
+        sort_words("builder")[0] == [] and pr.from_word(sort_words("builder")[1][0]) is None,  # not a list
+        pr.from_word("Builder").name == "builder" and pr.from_word(" miner ").name == "miner",
+        all(pr.from_word(w) is None for w in ("none", "nosuch", "../x", "x" * 5000, 12345, None, ["builder"], "sonnet")),
+        shown("nosuch\n@all") == "nosuch??all" and shown("x" * 40) == "x" * 24 + "..." and shown(["a"]) == "??a??",
+        listed(["a", "b", "c", "d", "e"]) == "a, b, c and 2 more",
+    ]
+    check("add words: model words are the model in any case or order, the rest the profile; odd values name none",
+          all(got), got)
+
+
 def test_profile_chat():
     """The owner's profile lines are handled by code: no model call, never an order."""
     import asyncio as _a
@@ -3037,6 +3214,878 @@ def test_profile_planner_prompt():
     got = _a.run(run())
     check("profile prompt: none adds nothing; one is appended as written; a change restarts the planner once, at its "
           "next turn, with the new instructions", all(got), got)
+
+
+def test_mall_role_tags():
+    import asyncio as _a
+    from jev.roletags import RoleTags, places, role_of
+    from jev.steps import Runner, mall_craft_plan
+    check("role tags: the word after serf: in any case, free text after it; serf:mallard and junk are not malls",
+          [role_of(t) for t in ("serf:mall", "SERF:MALL big one", "Serf:Mall\nnote", "serf:mallard", "mall",
+                                "serf: mall", "serf:", "", None, 12, "serf:" + "x" * 5000)]
+          == ["mall", "mall", "mall", "mallard", None, None, None, None, None, None, "x" * 59])
+    tags = [{"text": "serf:mall", "x": 1, "y": 2}, {"text": "serf:mall", "x": float("inf"), "y": 0},
+            {"text": "serf:mall", "x": "?", "y": 0}, "junk", {"text": "serf:mall", "x": 5, "y": 5, "surface": "gleba"},
+            {"icon": "iron-chest", "x": 0, "y": 0}]
+    check("role tags: odd positions, non-dict tags and another planet's tags are skipped",
+          places(tags, "mall", "nauvis") == [{"x": 1.0, "y": 2.0, "text": "serf:mall"}], places(tags, "mall", "nauvis"))
+
+    class G:
+        surface = "nauvis"
+        name = "serf"
+
+        def __init__(self, reply):
+            self.reply, self.calls = reply, []
+
+        async def call(self, op, **kw):
+            self.calls.append(op)
+            if isinstance(self.reply, Exception):
+                raise self.reply
+            return self.reply
+
+        async def me(self):
+            return {"position": [0, 0], "inventory": {"iron-plate": 10}}
+
+    async def run():
+        rt = RoleTags()
+        g = G({"tags": [{"text": "serf:mall far", "x": 300, "y": 0}, {"text": "serf:mall near", "x": 0, "y": 50}]})
+        a = await rt.malls(g, (0, 0), "nauvis")
+        b = await rt.malls(g, (0, 100), "nauvis")
+        bad = await RoleTags().malls(G(RuntimeError("no reply")), (0, 0), "nauvis")
+        r = Runner(G({"materials": {}}))
+        none = await r.from_malls({"inserter": 5})
+        return a, b, g.calls, bad, none
+    a, b, calls, bad, none = _a.run(run())
+    check("role tags: malls nearest first, from wherever the serf is; the tags are read once a minute",
+          [m["text"] for m in a] == ["serf:mall near", "serf:mall far"] and round(b[0]["d"]) == 50
+          and calls == ["tags"], (a, b, calls))
+    check("role tags: an unreadable tags reply means no malls; with no mall, getting items does nothing new",
+          bad == [] and none == {}, (bad, none))
+    rec = {"iron-gear-wheel": {"category": "crafting", "ingredients": {"iron-plate": 2}, "makes": 1},
+           "inserter": {"category": "crafting",
+                        "ingredients": {"electronic-circuit": 1, "iron-gear-wheel": 1, "iron-plate": 1}, "makes": 1},
+           "iron-plate": {"category": "smelting", "ingredients": {"iron-ore": 1}, "makes": 1}}
+    can, takes, crafts = mall_craft_plan("inserter", 5, {}, {"iron-gear-wheel": 3, "electronic-circuit": 10,
+                                                             "iron-plate": 100}, rec)
+    check("mall crafting: ready-made ingredients first, the rest crafted from mall plates, lowest level first",
+          can == 5 and takes == {"electronic-circuit": 5, "iron-gear-wheel": 3, "iron-plate": 9}
+          and crafts == [("iron-gear-wheel", 2), ("inserter", 5)], (can, takes, crafts))
+    can, takes, crafts = mall_craft_plan("inserter", 5, {"iron-plate": 4}, {"iron-plate": 100}, rec)
+    check("mall crafting: nothing when the malls can't make it (no circuits), and the pockets go first",
+          (can, takes) == (0, {}) and mall_craft_plan("iron-gear-wheel", 5, {"iron-plate": 4}, {"iron-plate": 100},
+                                                     rec)[1] == {"iron-plate": 6})
+
+
+def test_mall_wait():
+    import asyncio as _a
+    import time as _t
+    from jev import steps as st
+    from jev.roletags import RoleTags
+
+    class G:
+        surface = "nauvis"
+        name = "serf"
+
+        def __init__(self, ents, out=0):
+            self.ents, self.out, self.inv, self.said, self.calls = ents, out, {}, [], []
+
+        async def call(self, op, **kw):
+            self.calls.append(op)
+            if op == "tags":
+                return {"tags": [{"text": "serf:mall", "x": 300, "y": 0}]}
+            if op == "sources":
+                n = self.out
+                return {"sources": {"stone-furnace": [{"p": [306.5, 2.5], "n": n}] if n else []}}
+            return {}
+
+        async def scan(self, center=None, radius=24, **_):
+            self.calls.append("scan")
+            return {"ents": self.ents}
+
+        async def me(self):
+            return {"position": [0, 0], "inventory": dict(self.inv)}
+
+        async def run(self, a, timeout=None, **_):
+            if a.get("op") == "take":
+                k = min(self.out, int(a.get("count") or self.out))
+                self.out -= k
+                self.inv["stone-furnace"] = self.inv.get("stone-furnace", 0) + k
+            return {"ok": True, "msg": "ok"}
+
+        async def say(self, text):
+            self.said.append(text)
+
+    clock = [1000.0]
+    real = (_t.time, _t.monotonic, _a.sleep)
+
+    async def sleep(d, result=None):
+        clock[0] += d
+        await real[2](0)
+
+    machine = {"n": "assembling-machine-1", "t": "assembling-machine", "x": 306.5, "y": 2.5, "r": "stone-furnace"}
+    ghost = dict(machine, ghost=True, r="inserter")
+    far = dict(machine, x=400.5, r="inserter")
+    _t.time = _t.monotonic = lambda: clock[0]
+    _a.sleep = sleep
+    try:
+        async def run():
+            rt = RoleTags()
+            g = G([machine, ghost, far])
+            mall = {"x": 300.0, "y": 0.0}
+            made = (await rt.makers(g, mall, "stone-furnace"), await rt.makers(g, mall, "inserter"))
+            scans = g.calls.count("scan")
+            stopped = st.Runner(G([machine]))
+            t0 = clock[0]
+            gave = await stopped.wait_at_mall([("stone-furnace", 5)])
+            waited = clock[0] - t0
+            again = await stopped.wait_at_mall([("stone-furnace", 5)])
+            ready = st.Runner(G([machine], out=7))
+            got = await ready.wait_at_mall([("boiler", 1), ("stone-furnace", 5)])
+            none = await st.Runner(G([])).wait_at_mall([("stone-furnace", 5)])
+            told = st.Runner(G([machine]))
+            told.abort = lambda: True
+            t1 = clock[0]
+            await told.wait_at_mall([("stone-furnace", 5)])
+            return made, scans, gave, waited, again, stopped.g.said, got, ready.g.inv, none, clock[0] - t1, told.g.said
+        made, scans, gave, waited, again, said, got, inv, none, stop_secs, stop_said = _a.run(run())
+    finally:
+        _t.time, _t.monotonic, _a.sleep = real
+    check("mall wait: a mall makes what a machine inside it has set (ghosts and machines past 48 tiles don't count); "
+          "one scan a minute", made == ([(306.5, 2.5)], []) and scans == 1, (made, scans))
+    check("mall wait: a stopped mall is waited on for 3 minutes, said once, then mining is said; no second wait soon",
+          gave is None and 170 <= waited <= 190 and again is None and len(said) == 2
+          and "stone-furnace" in said[0] and "min" in said[1], (gave, waited, again, said))
+    check("mall wait: output is taken as it comes; the first thing in the chain a mall makes is waited for",
+          got == ("stone-furnace", 5) and inv.get("stone-furnace") == 5, (got, inv))
+    check("mall wait: no mall that makes it, no wait; a stop ends the wait at once and says nothing about mining",
+          none is None and stop_secs < 1 and len(stop_said) == 1, (none, stop_secs, stop_said))
+
+
+class _MallWorld:
+    """A small fake game for the mall regressions: chests and assembling machines (a machine with `per_min` restocks
+    its output on the fake clock), map tags, a mod `fetch` that takes from the nearest holder within 1,500 tiles and
+    can't craft (no plates anywhere), and no robots."""
+    surface = "nauvis"
+    name = "serf"
+
+    def __init__(self, clock, chests, tags):
+        self.clock, self.last, self.chests, self.said, self.mined, self.calls = clock, clock[0], chests, [], [], []
+        self.tags = [dict(t) for t in tags]
+        self.inv, self.pos = {}, [0.0, 0.0]
+
+    def sync(self):
+        dt, self.last = self.clock[0] - self.last, self.clock[0]
+        for c in self.chests:
+            if c.get("per_min"):
+                c["made"] = c.get("made", 0.0) + c["per_min"] * dt / 60
+                k = int(c["made"])
+                c["made"] -= k
+                c["items"][c["r"]] = c["items"].get(c["r"], 0) + k
+
+    def near(self, item, x, y, r):
+        out = [c for c in self.chests if c["items"].get(item, 0) > 0 and math.hypot(c["x"] - x, c["y"] - y) <= r]
+        return sorted(out, key=lambda c: math.hypot(c["x"] - x, c["y"] - y))
+
+    def give(self, c, item, n):
+        n = min(n, c["items"].get(item, 0))
+        c["items"][item] -= n
+        self.inv[item] = self.inv.get(item, 0) + n
+        self.pos = [c["x"], c["y"]]
+
+    async def me(self):
+        self.sync()
+        return {"position": list(self.pos), "inventory": dict(self.inv), "surface": "nauvis"}
+
+    async def run(self, a, timeout=None, **_):
+        self.sync()
+        op = a.get("op")
+        if op == "fetch":
+            item, want = a["item"], int(a.get("count") or 1)
+            for c in self.near(item, self.pos[0], self.pos[1], 1500):
+                self.give(c, item, want - self.inv.get(item, 0))
+            ok = self.inv.get(item, 0) >= want
+            return {"ok": ok, "msg": f"have {want} {item}" if ok else f"can't get {want} {item}"}
+        if op == "take":
+            c = next((c for c in self.chests if abs(c["x"] - a["x"]) < 1 and abs(c["y"] - a["y"]) < 1), None)
+            if c:
+                self.give(c, a["item"], int(a.get("count") or 1))
+            return {"ok": bool(c), "msg": "took"}
+        if op == "mine":
+            self.mined.append(a.get("item"))
+            self.inv[a["item"]] = self.inv.get(a["item"], 0) + int(a.get("count") or 1)
+            return {"ok": True, "msg": "mined"}
+        if op in ("grab", "craft", "request"):
+            return {"ok": False, "msg": "nothing"}
+        return {"ok": True, "msg": "ok"}
+
+    async def act(self, acts, **_):
+        self.jobs = [await self.run(a) for a in acts]
+        return list(range(len(acts)))
+
+    async def wait_job(self, jid, timeout=None):
+        return self.jobs[jid]
+
+    async def cancel(self, *a, **k):
+        return None
+
+    async def say(self, text):
+        self.said.append(text)
+
+    async def scan(self, center=None, radius=24, **_):
+        return await self.call("scan", center=center, radius=radius)
+
+    async def call(self, op, **kw):
+        self.sync()
+        self.calls.append(op)
+        if op == "tags":
+            c = kw.get("center") or [0, 0]
+            out = sorted(self.tags, key=lambda t: math.hypot(t["x"] - c[0], t["y"] - c[1]))
+            return {"tags": out[:int(kw.get("limit") or 60)], "total": len(out)}
+        if op == "scan":
+            cx, cy = kw["center"]
+            return {"ents": [{"n": "assembling-machine-1", "x": c["x"], "y": c["y"], "r": c["r"]} for c in self.chests
+                             if c.get("r") and abs(c["x"] - cx) <= kw["radius"] and abs(c["y"] - cy) <= kw["radius"]]}
+        if op == "sources":
+            res, tot = {}, {}
+            for i in kw.get("items") or []:
+                lst = [{"p": [c["x"], c["y"]], "n": c["items"][i]} for c in self.near(i, kw["x"], kw["y"], kw["radius"])]
+                res[i], tot[i] = lst[:int(kw.get("limit") or 5)], sum(s["n"] for s in lst)
+            return {"sources": res, "totals": tot}
+        if op == "query" and kw.get("what") == "materials":
+            tot = {}
+            for c in self.chests:
+                for i, n in c["items"].items():
+                    tot[i] = tot.get(i, 0) + n
+            return {"materials": tot}
+        return {}
+
+
+def _mall_run(world_fn, coro_fn):
+    """Run coro_fn(runner) against a _MallWorld on a fake clock; returns (result, world, fake seconds)."""
+    import asyncio as _a
+    import time as _t
+    from jev import steps as st
+    clock = [5000.0]
+    real = (_t.time, _t.monotonic, _a.sleep)
+
+    async def sleep(d, result=None):
+        clock[0] += float(d)
+        await real[2](0)
+    _t.time = _t.monotonic = lambda: clock[0]
+    _a.sleep = sleep
+    try:
+        w = world_fn(clock)
+        rn = st.Runner(w)
+        rn.recipes = {"stone-furnace": {"category": "crafting", "ingredients": {"stone": 5}, "makes": 1},
+                      "iron-gear-wheel": {"category": "crafting", "ingredients": {"iron-plate": 2}, "makes": 1},
+                      "inserter": {"category": "crafting", "ingredients": {"iron-gear-wheel": 1, "iron-plate": 1},
+                                   "makes": 1},
+                      "iron-plate": {"category": "smelting", "ingredients": {"iron-ore": 1}, "makes": 1}}
+        t0 = clock[0]
+        r = _a.run(coro_fn(rn))
+        return r, w, clock[0] - t0
+    finally:
+        _t.time, _t.monotonic, _a.sleep = real
+
+
+def test_mall_wait_every_way():
+    """Step 5 (wait at a mall that makes the item) applies to every way of getting items, not only before mining:
+    a fetch step, a craft step, stock, and an ensure with no mining path (gears from plates nobody has) all wait at
+    a mall that makes the item but has run out (eval defect 1, 2026-12-17)."""
+    mall = {"text": "serf:mall", "x": 300.0, "y": 0.0}
+
+    def world(recipe, per_min):
+        return lambda clock: _MallWorld(clock, [{"x": 306.5, "y": 2.5, "items": {}, "r": recipe, "per_min": per_min}],
+                                        [mall])
+    ways = {"fetch step": ("stone-furnace", lambda rn: rn.run({"do": "fetch", "item": "stone-furnace", "count": 5})),
+            "ensure, no mining path": ("iron-gear-wheel", lambda rn: rn.ensure("iron-gear-wheel", 5)),
+            "craft step": ("iron-gear-wheel", lambda rn: rn.run({"do": "craft", "recipe": "iron-gear-wheel",
+                                                                 "count": 5})),
+            "stock": ("iron-gear-wheel", lambda rn: rn.stock({"iron-gear-wheel": 5}))}
+    for way, (item, fn) in ways.items():
+        r, w, secs = _mall_run(world(item, 6), fn)
+        ok = r == {} if way == "stock" else r.get("ok")
+        said = " ".join(w.said)
+        check(f"mall wait, every way of getting items ({way}): for what a mall makes but has run out of, it waits "
+              "there for its output and says so", ok and w.inv.get(item, 0) >= 5 and secs <= 240 and not w.mined
+              and "mall" in said and item in said, (way, r, w.inv, secs, w.said))
+    r, w, secs = _mall_run(world("stone-furnace", 0), ways["fetch step"][1])
+    check("mall wait, every way: a stopped mall is waited on about 3 minutes, then the fetch fails without claiming "
+          "it mines (nothing mines after a fetch step)", not r.get("ok") and 170 <= secs <= 190 and len(w.said) == 2
+          and "mine" not in w.said[1].lower() and "3 min" in w.said[1], (r, secs, w.said))
+    r, w, secs = _mall_run(world("inserter", 6), ways["fetch step"][1])
+    check("mall wait, every way: a mall that doesn't make the item is no reason to wait",
+          not r.get("ok") and secs < 1 and not w.said, (r, secs, w.said))
+    r, w, secs = _mall_run(lambda clock: _MallWorld(clock, [], []), ways["fetch step"][1])
+    check("mall wait, every way: with no mall, a failing fetch fails at once as before",
+          not r.get("ok") and secs < 1 and not w.said and w.calls.count("tags") == 1, (r, secs, w.said, w.calls))
+
+
+def test_mall_every_mall():
+    """Every mall on the planet, nearest first, at any distance (Martin's Q2: "All malls first"): no cap on how many
+    malls are looked at, and a planet with more tags than one read returns still has all its malls read (eval
+    defect 2, 2026-12-17)."""
+    import asyncio as _a
+    from jev.roletags import READ_LIMIT, RoleTags
+    malls = [{"text": f"serf:mall m{i}", "x": 300.0 + 200 * i, "y": 0.0} for i in range(9)]
+    junk = [{"text": f"tag {i}", "x": i / 10, "y": 0.0} for i in range(READ_LIMIT + 100)]  # nearer than any mall
+
+    def world(clock):
+        return _MallWorld(clock, [{"x": 1904.5, "y": 2.5, "items": {"inserter": 50}},
+                                  {"x": 20.5, "y": 0.5, "items": {"inserter": 50}}], malls + junk)
+    r, w, _ = _mall_run(world, lambda rn: rn.ensure("inserter", 10))
+    check("every mall: a ninth mall (1,600 tiles off, past 500 nearer tags) is used before a plain chest",
+          r.get("ok") and w.chests[0]["items"]["inserter"] == 40 and w.chests[1]["items"]["inserter"] == 50
+          and w.calls.count("tags") == 2, (r, w.chests, w.calls.count("tags")))
+    w2 = _MallWorld([0.0], [], malls + junk)
+    found = _a.run(RoleTags().malls(w2, (0, 0), "nauvis"))
+    check("every mall: RoleTags.malls lists all nine, nearest first",
+          [m["text"] for m in found] == [m["text"] for m in malls], [m["text"] for m in found])
+    w3 = _MallWorld([0.0], [], malls[:2])
+    _a.run(RoleTags().malls(w3, (0, 0), "nauvis"))
+    check("every mall: a planet with few tags is read in one call", w3.calls == ["tags"], w3.calls)
+
+
+def test_mall_planner_text():
+    import asyncio as _a
+    from types import SimpleNamespace
+    from jev.actor import Actor
+    from jev.roletags import RoleTags, planner_words
+
+    class G:
+        surface = "nauvis"
+
+        def __init__(self, tags, chests):
+            self.tags, self.chests, self.calls = tags, chests, []  # chests: [(x, y, {item: n}, recipe)]
+
+        async def me(self):
+            return {"position": [0, 0], "inventory": {}, "surface": "nauvis"}
+
+        async def scan(self, center=None, radius=24, **_):
+            self.calls.append("scan")
+            return {"ents": [{"n": "assembling-machine-1", "x": x, "y": y, "r": r}
+                             for x, y, _i, r in self.chests if r and abs(x - center[0]) <= radius]}
+
+        async def call(self, op, **kw):
+            self.calls.append(op)
+            if op == "tags":
+                return {"tags": self.tags}
+            if op == "query":
+                tot = {}
+                for _x, _y, items, _r in self.chests:
+                    for i, n in items.items():
+                        tot[i] = tot.get(i, 0) + n
+                return {"materials": tot}
+            if op == "sources":
+                self.asked = list(kw["items"])
+                near = [c for c in self.chests if math.hypot(c[0] - kw["x"], c[1] - kw["y"]) <= kw["radius"]]
+                return {"totals": {i: sum(c[2].get(i, 0) for c in near) for i in kw["items"]}}
+            return {}
+
+    def words(g):
+        me = SimpleNamespace(g=g, runner=SimpleNamespace(roletags=RoleTags()), log=lambda *_: None)
+        return _a.run(Actor._malls_words(me))
+
+    chests = [(304.5, 2.5, {"iron-gear-wheel": 100, "inserter": 12}, None), (306.5, 2.5, {}, "stone-furnace"),
+              (20.5, 0.5, {"iron-plate": 50}, None)]
+    g = G([{"text": "serf:mall main\nmall", "x": 300.0, "y": 0.0}], chests)
+    text = words(g)
+    check("mall planner text: where the mall is ([gps] of its tag), what it holds and makes, any distance away",
+          "[gps=300,0]" in text and "100 iron-gear-wheel, 12 inserter" in text and "make stone-furnace" in text
+          and '"main mall"' in text and "iron-plate" not in text.split("holds")[1].split("\n")[0], text)
+    check("mall planner text: says to take from the mall rather than mine, and to wait there before mining",
+          "mine" in text and "wait" in text and "\n- the mall" in text, text)
+    plain = G([{"text": "mall", "x": 300.0, "y": 0.0}, {"text": "serf:mallard", "x": 1.0, "y": 1.0}], chests)
+    check("mall planner text: no serf:mall tag (a plain mall tag, serf:mallard), no mall lines and no lookups",
+          words(plain) == "" and plain.calls == ["tags"], plain.calls)
+    two = planner_words([{"x": -600.4, "y": 0.04, "text": "serf:mall", "d": 600, "holds": {}, "makes": []},
+                         {"x": "?", "y": 0}])
+    check("mall planner text: a mall holding nothing says so; a bad entry is skipped; no exponents or -0 in [gps]",
+          "[gps=-600.4,0]" in two and "nothing right now" in two and two.count("\n- the mall") == 1, two)
+    check("mall planner text: no malls, no text", planner_words([]) == "")
+
+
+def test_messaging_far_answer_bounded():
+    """A turn answering another player's serf's question may look and send that serf notes; every other tool with an
+    effect is refused. Other turns keep every tool."""
+    from jev.thinker import TEAM_TOOLS, TOOLS, Request, answer_bound
+    far = Request("question", "visitor, bob's serf, asks you: \"gears?\"", None, far="visitor", far_owner="bob")
+    own = Request("question", "builder, your fellow serf (same player), asks: \"gears?\"", None)
+    order = Request("order", "build smelting", 3)
+    names = [t[0] for t in TOOLS + TEAM_TOOLS]
+    effects = {"submit_plan", "start_project", "save_lesson", "save_note", "save_design", "say", "message"}
+    refused = {n for n in names if (answer_bound(far, n, {"to": "builder", "kind": "note"}) or "").startswith("refused")}
+    ok_note = answer_bound(far, "message", {"to": "Visitor", "kind": "note", "text": "40 gears"}) is None
+    bad = [answer_bound(far, "message", {"to": "visitor", "kind": k}) for k in ("work", "question")]
+    free = all(answer_bound(r, n, {"to": "builder", "kind": "work"}) is None for r in (own, order, None) for n in names)
+    check("messaging: answering another player's serf, the planner can only look and send it notes; own turns keep "
+          "every tool", refused == effects and ok_note and all(b and b.startswith("refused") for b in bad) and free,
+          (sorted(refused), ok_note, bad, free))
+
+
+def test_messaging_far_answer_not_to_own_namesake():
+    """In a turn answering another player's serf, the note to the asker goes to that serf through the mod, even when
+    one of this player's serfs has its name as a profile, or the same name in other case (Team.resolve looks at this
+    player's serfs first). Outside such a turn a name still finds this player's serf as before."""
+    import asyncio as _a
+    from types import SimpleNamespace
+    from jev.thinker import Request, answer_bound
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+        team.set_messaging("anyone")
+        miner.mod_features = {"message"}
+        builder.profile = SimpleNamespace(name="visitor", summary="a namesake")
+        out = []
+        for far, owner in (("visitor", "bob"), ("Builder", "bob")):
+            req = Request("question", f"{far}, {owner}'s serf, asks you: \"gears?\"", None, far=far, far_owner=owner)
+            miner.thinker = SimpleNamespace(current=req, ask=lambda r: None)
+            args = {"to": far, "kind": "note", "text": "40 gears"}
+            ok = answer_bound(req, "message", args) is None
+            n = len(miner.g.calls)
+            got = await team.message(miner, args["to"], args["kind"], args["text"])
+            out.append(ok and got.startswith(f"sent to {far}, {owner}'s serf") and not builder.inbox
+                       and miner.g.calls[n:] == [("message", {"agent": "miner", "to": far, "kind": "note",
+                                                              "text": "40 gears"})])
+        miner.thinker = SimpleNamespace(current=Request("order", "build smelting", 3), ask=lambda r: None)
+        own = await team.message(miner, "visitor", "note", "iron is low")
+        out.append(own == "told builder" and [x[1:] for x in builder.inbox] == [("miner", "iron is low")])
+        team.set_messaging("own")
+        return out
+    got = _a.run(run())
+    check("messaging: answering another player's serf, the note goes to the asker, never to this player's serf with "
+          "its name or profile; other turns still reach that serf", all(got), got)
+
+
+def test_messaging_far_question_not_folded():
+    """Another player's serf's question gets a turn of its own: it isn't folded into the player's own question (or
+    the reverse), since its turn is bounded and the player's mustn't run under its text."""
+    import asyncio
+    import tempfile
+    from jev.thinker import Request, Thinker
+
+    async def on_plan(plan, req):
+        pass
+
+    async def run():
+        th = Thinker("serf", {}, on_plan, Path(tempfile.mkdtemp()))
+        turns = []
+
+        async def turn(prompt, req):
+            turns.append((prompt, req.far))
+        th._turn = turn
+        th.ask(Request("question", "alex asked in chat: what's up?", None))
+        th.ask(Request("question", "visitor asks: gears?", None, far="visitor", far_owner="bob"))
+        th.ask(Request("question", "alex asked in chat: and now?", None))
+        task = asyncio.create_task(th._loop())
+        for _ in range(20):
+            await asyncio.sleep(0.002)
+        task.cancel()
+        return turns
+    got = asyncio.run(run())
+    check("messaging: another player's serf's question is its own turn, never folded with the player's",
+          len(got) == 2 and got[1] == ("visitor asks: gears?", "visitor") and "and now?" in got[0][0], got)
+
+
+def test_guest_question_bounded():
+    """A question another player asks this player's serf in chat (messaging anyone) is a bounded turn: the planner
+    may look and answer in chat (say), every other tool with an effect is refused. The owner's question keeps every
+    tool, and a guest's question is never folded with the owner's."""
+    import asyncio as _a
+    import tempfile
+    from types import SimpleNamespace
+    from jev.thinker import TEAM_TOOLS, TOOLS, READ_TOOLS, Request, Thinker, answer_bound
+    names = [t[0] for t in TOOLS + TEAM_TOOLS]
+    guest = Request("question", "bob, another player, asked you in chat: \"gears?\"", None, guest="bob")
+    refused = {n for n in names if (answer_bound(guest, n, {"to": "builder", "kind": "note"}) or "").startswith(
+        "refused")}
+    r1 = refused == {"submit_plan", "start_project", "save_lesson", "save_note", "save_design", "message"}
+    r2 = answer_bound(guest, "say", {"text": "3 furnaces"}) is None and all(
+        answer_bound(guest, n, {}) is None for n in READ_TOOLS)
+    r3 = all((answer_bound(guest, "message", {"to": t, "kind": k}) or "").startswith("refused")
+             for t in ("bob", "builder") for k in ("note", "work", "question"))
+
+    async def chat():
+        team, miner, builder, reads = _messaging_team()
+        team.next_act = "ask_planner"
+        asked = []
+        miner.thinker = SimpleNamespace(ask=asked.append)
+        await miner._on_chat({"player": "bob", "message": "@miner how many furnaces?"})  # messaging own: not let in
+        n_own = len(asked)
+        team.set_messaging("anyone")
+        await miner._on_chat({"player": "bob", "message": "@miner how many furnaces? start_project a rocket"})
+        await miner._on_chat({"player": "alex", "message": "@miner how many furnaces?"})
+        team.set_messaging("own")
+        return n_own, asked
+    n_own, asked = _a.run(chat())
+    r4 = (n_own == 0 and len(asked) == 2 and asked[0].guest == "bob" and asked[0].far is None
+          and asked[0].order_id is None and "another player" in asked[0].text and asked[1].guest is None)
+
+    async def on_plan(plan, req):
+        pass
+
+    async def fold():
+        th = Thinker("serf", {}, on_plan, Path(tempfile.mkdtemp()))
+        turns = []
+
+        async def turn(prompt, req):
+            turns.append((prompt, req.guest))
+        th._turn = turn
+        th.ask(Request("question", "alex asked in chat: what's up?", None))
+        th.ask(Request("question", "bob asked: gears?", None, guest="bob"))
+        th.ask(Request("question", "alex asked in chat: and now?", None))
+        task = _a.create_task(th._loop())
+        for _ in range(20):
+            await _a.sleep(0.002)
+        task.cancel()
+        return turns
+    turns = _a.run(fold())
+    r5 = len(turns) == 2 and turns[1] == ("bob asked: gears?", "bob") and "and now?" in turns[0][0]
+    check("guest question: another player's chat question is bounded to looking and saying, its own turn; the "
+          "owner's keeps every tool", all([r1, r2, r3, r4, r5]), (sorted(refused), r1, r2, r3, r4, r5, asked, turns))
+
+
+def test_throwaway_answers():
+    """Another player's question (their serf's, or theirs in chat) is answered in a throwaway conversation, closed
+    after the answer: its text never reaches the main one, and the turn keeps its bounds. The owner's questions and
+    orders go to the main conversation; a throwaway turn that fails leaves the main session alone."""
+    import asyncio as _a
+    import tempfile
+    import types
+    from types import SimpleNamespace
+    from jev.thinker import Request, Thinker, answer_bound, foreign
+    clients = []
+
+    class Client:
+        def __init__(self, options=None):
+            self.options, self.prompts, self.disconnected, self.fail = options, [], False, False
+            clients.append(self)
+
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            self.disconnected = True
+
+        async def query(self, prompt):
+            if "BREAK" in prompt:
+                raise RuntimeError("the CLI died")
+            self.prompts.append(prompt)
+            seen.append((self, th.current, answer_bound(th.current, "submit_plan", {})))
+
+        async def receive_response(self):
+            return
+            yield
+
+        async def interrupt(self):
+            pass
+
+    sdk = types.ModuleType("claude_agent_sdk")
+    sdk.ClaudeSDKClient = Client
+    sdk.AssistantMessage = type("AssistantMessage", (), {})
+    sdk.ResultMessage = type("ResultMessage", (), {})
+    sdk.TextBlock = type("TextBlock", (), {})
+    real = sys.modules.get("claude_agent_sdk")
+    seen, answers, restarts = [], [], []
+
+    async def on_plan(plan, req):
+        answers.append((req, plan))
+
+    th = Thinker("serf", {}, on_plan, Path(tempfile.mkdtemp()))
+
+    async def run():
+        th._options = SimpleNamespace(model="claude-opus-5-5", effort=None, system_prompt="x")
+        th.client = Client()
+
+        async def restart():
+            restarts.append(1)
+        th._restart = restart
+        th.ask(Request("question", "alexserf asks: gears? MARK-far", None, far="alexserf", far_owner="alex"))
+        th.ask(Request("question", "alex asked in chat: furnaces? MARK-guest", None, guest="alex"))
+        th.ask(Request("question", "martin asked in chat: what's up?", None))
+        th.ask(Request("order", "ORDER-7: build smelting", 7))
+        th.ask(Request("question", "bob asked in chat: BREAK MARK-guest", None, guest="bob"))
+        task = _a.create_task(th._loop())
+        for _ in range(100):
+            await _a.sleep(0.005)
+            if th.queue.empty() and not th.busy:
+                break
+        task.cancel()
+        try:
+            await task
+        except BaseException:  # noqa: BLE001
+            pass
+    sys.modules["claude_agent_sdk"] = sdk
+    try:
+        _a.run(run())
+    finally:
+        if real is not None:
+            sys.modules["claude_agent_sdk"] = real
+        else:
+            sys.modules.pop("claude_agent_sdk", None)
+    main, asides = clients[0], clients[1:]
+    r1 = not any("MARK" in p for p in main.prompts) and any("ORDER-7" in p for p in main.prompts) and any(
+        "what's up" in p for p in main.prompts)
+    r2 = len(asides) == 3 and all(c.disconnected for c in asides) and [len(c.prompts) for c in asides] == [1, 1, 0]
+    r3 = all((c is main) != foreign(req) for c, req, _ in seen) and all(
+        (out or "").startswith("refused") == foreign(req) for _, req, out in seen)
+    r4 = not restarts and not main.disconnected and any(
+        req.guest == "bob" and plan.get("no_plan") and plan.get("error") for req, plan in answers)
+    r5 = (th._aside_client is None and asides[0].options is not th._options
+          and asides[0].options.model == "claude-opus-5-5")
+    check("throwaway answers: another player's question goes to a throwaway conversation, closed after it and bounded; "
+          "the owner's questions and orders go to the main one", all([r1, r2, r3, r4, r5]),
+          (r1, r2, r3, r4, r5, main.prompts, [c.prompts for c in asides], restarts))
+
+
+class _BeltWorld:
+    """A small fake game for hand-grabbing off belts: the mod's grab op (the nearest belt carrying the item within 64
+    tiles of x,y or of the serf, everything in reach, at most 30 s a call), belts that refill on the fake clock, no
+    chests. Every op is recorded, so a test can see it only ever grabbed."""
+    name, surface = "serf", "nauvis"
+
+    def __init__(self, clock, belts):
+        self.clock, self.last, self.belts = clock, clock[0], [dict(b) for b in belts]
+        self.inv, self.pos, self.ops, self.grabs, self.said = {}, [0.0, 0.0], [], [], []
+
+    def sync(self):
+        dt, self.last = self.clock[0] - self.last, self.clock[0]
+        for b in self.belts:
+            b["stock"] += b.get("rate", 0) * dt
+
+    async def me(self):
+        self.sync()
+        return {"position": list(self.pos), "inventory": dict(self.inv), "surface": "nauvis"}
+
+    async def run(self, a, timeout=None, **_):
+        self.sync()
+        self.ops.append(a.get("op"))
+        if a.get("op") != "grab":
+            return {"ok": False, "msg": "can't"}
+        item, want = a["item"], int(a.get("count") or 50)
+        c = (a["x"], a["y"]) if a.get("x") is not None else tuple(self.pos)
+        near = [b for b in self.belts if b["item"] == item and int(b["stock"]) > 0
+                and math.hypot(b["x"] - c[0], b["y"] - c[1]) <= 64]
+        self.grabs.append(c)
+        if not near:
+            return {"ok": False, "msg": f"no belt within 64 tiles carries {item}"}
+        b = min(near, key=lambda b: math.hypot(b["x"] - self.pos[0], b["y"] - self.pos[1]))
+        self.pos = [b["x"], b["y"]]
+        got, t0 = 0, self.clock[0]
+        while True:
+            self.sync()
+            n = min(int(b["stock"]), want - got)
+            b["stock"] -= n
+            got += n
+            if got >= want or self.clock[0] - t0 >= 30:
+                break
+            self.clock[0] += 1
+        self.inv[item] = self.inv.get(item, 0) + got
+        return {"ok": True, "msg": f"grabbed {got} {item} off belts", "got": got} if got else \
+            {"ok": False, "msg": "nothing to grab within reach"}
+
+    async def call(self, op, **kw):
+        return {}
+
+    async def act(self, acts, **_):
+        return []
+
+    async def say(self, text):
+        self.said.append(text)
+
+
+def test_grab_reach():
+    """Hand-grabbing for an item (stage 4, Martin: "raise the radius to 128 for hand grabbing, and give it 2 mins of
+    grab time"): a belt up to 128 tiles off in any direction is found by searching around a ring of points (the mod
+    searches 64 around each), one past that is left alone, a slow belt is grabbed from for about 2 minutes in all,
+    it stops as soon as it has enough, and the only op it sends is grab."""
+    import asyncio as _a
+    import time as _t
+    from jev import steps as st
+
+    def run(belts, want):
+        clock = [7000.0]
+        real = (_t.time, _t.monotonic, _a.sleep)
+
+        async def sleep(d, result=None):
+            clock[0] += float(d)
+            await real[2](0)
+        _t.time = _t.monotonic = lambda: clock[0]
+        _a.sleep = sleep
+        try:
+            w = _BeltWorld(clock, belts)
+            r = _a.run(st.Runner(w).grab_belts("iron-plate", want))
+            return r, w, clock[0] - 7000.0
+        finally:
+            _t.time, _t.monotonic, _a.sleep = real
+
+    far = [run([{"x": x, "y": y, "item": "iron-plate", "stock": 60}], 50)
+           for x, y in ((100.5, 0.5), (-0.5, -120.5), (88.5, 88.5), (-90.5, 85.5))]
+    check("grab reach: a belt up to 128 tiles off in any direction is found and grabbed from",
+          all(r.get("ok") and w.inv.get("iron-plate") == 50 for r, w, _ in far), [(r, w.grabs) for r, w, _ in far])
+    centres = far[0][1].grabs
+    check("grab reach: it searches around the serf and a ring of 16 points 63.5 tiles out, so no circle of 64 reaches "
+          "past 128", len(centres) >= 2 and centres[0] == (0.0, 0.0)
+          and all(abs(math.hypot(x, y) - 63.5) < 0.2 and math.hypot(x, y) + 64 <= st.GRAB_REACH
+                  for x, y in centres[1:]), centres)
+    r, w, secs = run([{"x": 200.5, "y": 0.5, "item": "iron-plate", "stock": 60}], 50)
+    check("grab reach: a belt 200 tiles off is left alone: nothing grabbed, one search round, no waiting",
+          not r.get("ok") and not w.inv and len(w.grabs) == 17 and secs == 0 and "128" in r.get("msg", ""),
+          (r, w.grabs, secs))
+    # (eval-fix, stage 4: the first ring sat 74 tiles out and took from a belt 137.5 tiles off.) Just past 128, in
+    # line with a ring point (straight out, diagonal) or between two: left alone.
+    past = [run([{"x": x, "y": y, "item": "iron-plate", "stock": 60}], 50)
+            for x, y in ((128.5, 0.5), (130.5, 0.5), (135.5, 0.5), (137.5, 0.5), (91.5, 91.5), (-0.5, -129.5),
+                         (119.5, 48.5))]
+    check("grab reach: a belt just past 128 tiles (128.5 to 137.5, any direction) is left alone",
+          all(not r.get("ok") and not w.inv.get("iron-plate") for r, w, _ in past),
+          [(r, w.inv) for r, w, _ in past])
+    r, w, secs = run([{"x": 20.5, "y": 0.5, "item": "iron-plate", "stock": 5, "rate": 0.5}], 100)
+    check("grab reach: a slow belt is grabbed from for about 2 minutes in all, then it stops with what it got",
+          r.get("ok") and 55 <= w.inv.get("iron-plate", 0) <= 75 and 110 <= secs <= 150, (r, w.inv, secs))
+    r, w, secs = run([{"x": 20.5, "y": 0.5, "item": "iron-plate", "stock": 200}], 30)
+    check("grab reach: with enough on the belt it stops at once (one grab)",
+          r.get("ok") and w.inv.get("iron-plate") == 30 and len(w.grabs) == 1 and secs == 0, (r, w.grabs, secs))
+    r, w, secs = run([{"x": 20.5, "y": 0.5, "item": "iron-plate", "stock": 30}], 100)
+    check("grab reach: a belt that runs dry is waited on briefly (20 s), not for the whole 2 minutes",
+          r.get("ok") and w.inv.get("iron-plate") == 30 and secs <= 60, (r, w.inv, secs))
+    allops = [op for _, w, _ in far for op in w.ops]
+    check("grab reach: it only grabs (never mines, rotates, places or removes anything)",
+          set(allops) == {"grab"}, allops)
+
+
+class _LookWorld(_BeltWorld):
+    """_BeltWorld with a mod whose ping lists `features`; with "belt_search" it answers that op like the mod (items on
+    belts within radius of x,y: count, nearest belt, distance), otherwise it refuses it as an unknown op."""
+    def __init__(self, clock, belts, features=("message", "belt_search")):
+        super().__init__(clock, belts)
+        self.features, self.calls = list(features), []
+
+    async def call(self, op, **kw):
+        self.calls.append((op, kw))
+        if op == "ping":
+            return {"version": "0.4.3", "features": self.features}
+        if op != "belt_search":
+            return {}
+        if "belt_search" not in self.features:
+            raise RuntimeError("control.lua: unknown op belt_search")
+        cx, cy, r = float(kw["x"]), float(kw["y"]), min(float(kw.get("radius") or 128), 128.0)
+        out = {}
+        for b in self.belts:
+            d = math.hypot(b["x"] - cx, b["y"] - cy)
+            if int(b["stock"]) < 1 or d > r or (kw.get("items") and b["item"] not in kw["items"]):
+                continue
+            e = out.setdefault(b["item"], {"n": 0, "at": [b["x"], b["y"]], "d": d})
+            e["n"] += int(b["stock"])
+            if d < e["d"]:
+                e["at"], e["d"] = [b["x"], b["y"]], d
+        return {"items": out}
+
+
+def test_belt_search():
+    """Stage 7 (#896): with a mod whose ping lists belt_search, one lookup (remembered about a minute, for every item)
+    says where belts carry what, and the serf grabs only there; with no belt carrying an item it sends no grab at all.
+    On an older mod the ring of grab calls is kept for the item wanted, an ingredient is looked for around the serf
+    only, and "no belt carries it here" is remembered for a minute."""
+    import asyncio as _a
+    import time as _t
+    from jev import steps as st
+
+    def run(world, fn):
+        clock = world.clock
+        real = (_t.time, _t.monotonic, _a.sleep)
+
+        async def sleep(d, result=None):
+            clock[0] += float(d)
+            await real[2](0)
+        _t.time = _t.monotonic = lambda: clock[0]
+        _a.sleep = sleep
+        try:
+            rn = st.Runner(world)
+            return _a.run(fn(rn)), rn
+        finally:
+            _t.time, _t.monotonic, _a.sleep = real
+
+    def looks(w):
+        return sum(1 for op, _ in w.calls if op == "belt_search")
+
+    async def three(rn):
+        return [await rn.grab_belts(i, 5) for i in ("iron-plate", "copper-plate", "iron-gear-wheel")]
+    w = _LookWorld([5000.0], [])
+    rs, _ = run(w, three)
+    check("belt search: three items with no belt carrying them: one lookup, no grab call at all",
+          looks(w) == 1 and not w.grabs and all(not r.get("ok") and "128" in r["msg"] for r in rs), (w.calls, w.grabs))
+
+    w = _LookWorld([5000.0], [{"x": 100.5, "y": 0.5, "item": "iron-plate", "stock": 60},
+                              {"x": 30.5, "y": 0.5, "item": "copper-plate", "stock": 60}])
+    (r, rn) = run(w, lambda rn: rn.grab_belts("iron-plate", 50))
+    c = w.grabs[0] if w.grabs else (0, 0)
+    check("belt search: a belt 100 tiles off is reached with one lookup and one grab, around a point no more than "
+          "63.5 tiles out that the belt is within 64 of", r.get("ok") and w.inv.get("iron-plate") == 50
+          and looks(w) == 1 and len(w.grabs) == 1 and math.hypot(*c) <= st.GRAB_RING + 0.1
+          and math.hypot(100.5 - c[0], 0.5 - c[1]) <= 64, (r, w.grabs, w.calls))
+
+    w = _LookWorld([5000.0], [{"x": 200.5, "y": 0.5, "item": "iron-plate", "stock": 60},
+                              {"x": 128.2, "y": 0.5, "item": "iron-plate", "stock": 60}])
+    r, _ = run(w, lambda rn: rn.grab_belts("iron-plate", 50))
+    check("belt search: belts past 127.5 tiles are left alone (asked within 127.5, no grab sent)",
+          not r.get("ok") and not w.grabs and not w.inv
+          and all(kw.get("radius") == st.BELT_LOOK_RADIUS for op, kw in w.calls if op == "belt_search"), (r, w.calls))
+
+    w = _LookWorld([5000.0], [])
+
+    async def later(rn):
+        await rn.grab_belts("iron-plate", 5)
+        w.clock[0] += st.BELT_LOOK_SECS + 1
+        await rn.grab_belts("iron-plate", 5)
+    run(w, later)
+    check("belt search: the lookup is asked again once a minute has passed", looks(w) == 2, w.calls)
+
+    # an older mod: no belt_search, so grab calls; the wanted item gets the ring, an ingredient only the serf's spot
+    w = _LookWorld([5000.0], [], features=("message",))
+
+    async def old(rn):
+        await rn.grab_belts("inserter", 1)
+        await rn.grab_belts("inserter", 1)
+        await rn.grab_belts("iron-plate", 2, far=False)
+        await rn.grab_belts("iron-plate", 2, far=False)
+        await rn.grab_belts("copper-plate", 2, far=False)
+        await rn.grab_belts("copper-plate", 2, far=True)
+    run(w, old)
+    check("belt search, older mod: ring for the wanted item (17 grabs), 1 grab for an ingredient, none again within "
+          "a minute, and a far search after a near one still searches the ring",
+          len(w.grabs) == 17 + 1 + 1 + 17 and looks(w) == 0, (len(w.grabs), w.calls))
+
+    # a ping that lists belt_search but a mod that refuses it: falls back to the grab search and stops asking
+    w = _LookWorld([5000.0], [{"x": 100.5, "y": 0.5, "item": "iron-plate", "stock": 60}])
+    w.features = ["message", "belt_search"]
+    real_call = w.call
+
+    async def refusing(op, **kw):
+        if op == "belt_search":
+            w.calls.append((op, kw))
+            raise RuntimeError("control.lua: unknown op belt_search")
+        return await real_call(op, **kw)
+    w.call = refusing
+    r, rn = run(w, lambda rn: rn.grab_belts("iron-plate", 50))
+    check("belt search: a mod that refuses the op is searched with grab instead, and not asked again",
+          r.get("ok") and w.inv.get("iron-plate") == 50 and "belt_search" not in rn.mod_features, (r, w.calls))
+
+
+def test_planner_prefers_belts():
+    """The planner's instructions say to take items off belts (the serf grabs them by hand) rather than mine ore for
+    them, and that the belts stay as they are."""
+    import re
+    import tempfile
+    from jev.thinker import Thinker
+
+    async def on_plan(plan, req):
+        pass
+    text = Thinker("serf", {}, on_plan, Path(tempfile.mkdtemp()))._system_prompt()
+    hit = [x for x in re.split(r"(?<=[.!?])\s+", text)
+           if "belt" in x and re.search(r"rather than mining", x) and "never changing the belts" in x]
+    check("planner: one sentence says to take items off belts rather than mine ore, without changing the belts",
+          len(hit) == 1, hit)
 
 
 if __name__ == "__main__":

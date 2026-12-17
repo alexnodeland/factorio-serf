@@ -4,7 +4,8 @@ profile shapes how a serf plans and what it favours; it never makes one turn dow
 Built-in profiles ship with the app (jev/data/profiles/*.md). A player's own live outside every checkout, in
 ~/.config/factorio-serf/profiles ($FACTORIO_SERF_CONFIG/profiles), so they carry across worlds; one with a built-in's
 name overrides it there. Which profile each serf has is kept in the same folder's serfs.json, by serf name, so a
-restarted app keeps it. A serf whose name is a profile's ("/serf add miner") starts with that profile.
+restarted app keeps it. A serf whose name is a profile's ("/serf add miner") starts with that profile, unless the add
+names one ("/serf add miner builder", or with a model word too: "/serf add bob sonnet builder"; jev/team.py).
 
 A profile file: a one-line summary, a blank line, then the instructions.
 
@@ -66,6 +67,20 @@ def load(name: str) -> Profile | None:
         if p.is_file():
             return _read(p, name, custom)
     return None
+
+
+def from_word(word: object) -> Profile | None:
+    """The profile a word from the game names ("/serf add bob builder"), any case; None when it names none or isn't
+    a profile name at all (a number, a list, "none", "../x", a very long string)."""
+    if not isinstance(word, str) or len(word) > 64:
+        return None
+    word = word.strip().lower()
+    return load(word) if valid_name(word) else None
+
+
+def names() -> list[str]:
+    """Every profile's name, built-ins first."""
+    return list(all_profiles())
 
 
 def all_profiles() -> dict[str, Profile]:

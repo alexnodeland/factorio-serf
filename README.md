@@ -71,7 +71,23 @@ stops).
 It gets materials the way a player in a bot base does. When it stands in (or within 40 tiles of) a logistic
 network that has robots and holds the items, robots bring them. Otherwise it walks to chests, and it hand-crafts only
 what isn't stored on its planet. Robots are tried again when chests can't be walked to. Personal logistics need
-logistic robotics researched.
+logistic robotics researched. When storage can't supply an item, it takes it off belts by hand before crafting or
+mining: any belt carrying it up to 128 tiles away, in any direction, for up to 2 minutes per item it needs, stopping as
+soon as it has enough. A belt farther than 128 tiles is never used (between its 16 search directions the reach drops
+to about 125 tiles). It only takes items; it never moves, turns or removes a belt.
+
+**Role tags** tell the serfs what a place is for: a map tag whose text starts with `serf:` and a role word (any
+case; words after it are notes for people, `serf:mall main mall`). `serf:mall` marks a mall: every container and
+machine output within 48 tiles of the tag. When a serf needs items it goes to the malls on its planet first, every
+one of them, nearest first, however far away they are, and hand-crafts what they don't hold from the ingredients they do. When the
+nearest mall is more than 100 tiles off and what it carries covers 40% or more of the need, it crafts that much from
+its pockets first. A mall that holds none of what's needed costs no trip. Then it gets the rest the usual way
+(robots, the chests near where it's working, hand-crafting). It would rather wait than mine: before it mines
+anything for an item a mall makes (a machine in the mall has that recipe set), and before any fetch, craft or stocking
+gives up on such an item, it goes to that mall and waits up to 3 minutes, taking the output as it comes, and says in
+chat what it's waiting for. Only then does it mine (or report the item short), and it says so. A mall that doesn't make the item is no reason to wait, and a mall that gave nothing in its 3 minutes isn't waited
+on again for that item for 5 minutes. Tags are read at most once a minute, and other `serf:` words mean nothing yet.
+With no `serf:mall` tag nothing changes. This needs no new mod.
 
 It also answers game questions from this game's own recipes and the Factorio wiki: `@serf how do I make plastic?`,
 `@serf what's on vulcanus?`. With mod 0.4.1 the answer opens in a window you can scroll and copy from (older mods: a
@@ -108,7 +124,8 @@ from taking over each other, and the server can cap how many each player has (mo
 
 **Several serfs:** each `/serf add` brings in another, up to the server's cap (2 unless the host changes it), and one
 `serf` app runs them all. Name them as you add them (`/serf add miner`). `@miner ...` talks to that one, `@serf ...`
-to the one you're talking with (a new order goes to a free one if that one is busy), and `@all ...` to all of them.
+to the one you're talking with (a new order goes to a free one if that one is busy), and `@mine ...` or `@team ...` to
+all of your own. `@all ...` reaches every player's serfs: all of yours, plus other players' when messaging allows it.
 `/serf remove miner` sends one away.
 
 **Serfs talk to each other:** your serfs see each other (each one's profile, what it's doing and its queue) and can
@@ -124,8 +141,13 @@ Who can message your serfs is up to you, and it's kept for every world:
 - `@serf messaging own` (the default): your serfs, with each other.
 - `@serf messaging anyone`: other players and their serfs too. Another player who names one of your serfs asks it
   for work, which runs after your own orders; they can change or stop only what they asked for, and they hear in
-  chat how it ended. Other players' serfs can send yours notes and jobs (not questions), a few every ten minutes per
-  player. That part needs serf mod 0.4.2 or later in the game, for everyone in it; on an older mod, other players still can.
+  chat how it ended. Other players' serfs can send yours notes, jobs and questions, a few every ten minutes per
+  player. A question goes to the asked serf's planner, quoted and marked as the other player's serf's, and the answer
+  goes back to the asker as a note. That part needs serf mod 0.4.2 or later in the game, for everyone in it; on an
+  older mod, other players still can.
+  Your `@all ...` also goes to one serf of each other player in the game, as a job that runs after their player's
+  own orders, and `@all stop` tells each of them to drop what you asked for. Their player's own messaging setting
+  decides whether their serf takes it. Settings, profile and help lines stay with your own serfs.
 - `@serf messaging off`: no messages between serfs.
 
 For your serfs and another player's to message each other, both of you need `@serf messaging anyone`, and the other
@@ -137,7 +159,14 @@ privately in chat, once an hour per player.
 shapes how a serf plans and what it favours; it never makes one turn down an order. Four are built in: `builder`,
 `miner`, `defender` (turrets, walls, ammo and the research behind them) and `ops` (looks at the whole base, finds what
 holds it back, and hands each fix to the serf that suits it). A serf named like a profile starts with
-it (`/serf add defender`), and each keeps the profile you gave it when you restart the app.
+it (`/serf add defender`), and each keeps the profile you gave it when you restart the app. You can also name the
+profile and the model as you add one: `/serf add bob builder`, `/serf add bob sonnet`, or `/serf add bob sonnet
+builder` (either order, any case). A model word (`opus`, `sonnet`, `haiku`, `fable`) is always the model; with none,
+the serf runs on the app's default (Opus unless `serf --model` says otherwise). A profile named this way beats one
+the serf's name would give it (`/serf add miner builder` gets builder), and it's kept just like
+`@bob profile builder`. A profile that doesn't exist still brings the serf in, without it, and chat lists the ones
+there are. A serf that's already here keeps its profile. This needs serf mod 0.4.5 or later; an older mod ignores the
+extra words.
 
 | | in chat |
 |---|---|
@@ -189,6 +218,43 @@ bench/ladder.sh 83 1 3 green oil blue purple                             # one o
 A campaign plays a world in generations (4 h each by default), each from the last one's save, or a new world when it
 got nowhere; progress is probed every few minutes against a 0-10 milestone ladder (`jev/progress.py`: smelting,
 power, red, green, oil, blue, purple, yellow, silo, rocket). Files go to `bench/campaigns/<name>/`.
+
+### In-game checks on a Steam install
+
+`tests/live_checks.py` drives a real headless server over RCON (no player, no planner, no model calls). The test
+servers come from `scripts/instance.py`, which runs the install in `server/factorio` by default. On a machine with
+only a Steam copy of Factorio, name that install with `FACTORIO_SERF_INSTALL` (the folder holding `bin/` and `data/`):
+
+```
+export FACTORIO_SERF_INSTALL=~/.local/share/Steam/steamapps/common/Factorio   # snap Steam: ~/snap/steam/common/.local/share/Steam/...
+.venv/bin/python scripts/instance.py newstage /tmp/serf-test/test.zip          # a fresh test map, biters off
+.venv/bin/python tests/live_checks.py --instance 61 --stage /tmp/serf-test/test.zip --only queue,abort
+```
+
+- **The variable:** only the install's `bin/` and `data/` are used. Unset, everything is as before (`server/factorio`).
+- **newstage:** writes a new map to the path you give it, so no save of yours is needed or touched. `queue` and `abort`
+  need nothing on the map; most other checks build near spawn, and some need the crew-test stage (Alex's server only).
+- **The try-outs:** `mallfar`, `mallpart`, `mallplanner`, `mallwait` (malls, `serf:mall` tags) and `beltfar`,
+  `beltnone` (grabbing off belts with `belt_search`) build their own fixture far from spawn and run on a newstage map,
+  with no model calls. `mallwait` waits out the real 3-minute mall wait, so it takes about 4 minutes.
+- **The slots:** instance K is its own folder `server/instances/K` (git-ignored), game port 34200+K and RCON 27100+K on
+  127.0.0.1, with a random password. Use slots 60-99, at most two at a time (61 and 62 on a desktop), and never two
+  runs on one slot: starting a slot stops whatever server holds it.
+- **Never point them at:** your own Factorio data folder (`~/.factorio`, or `~/snap/steam/common/.factorio` for snap
+  Steam: your saves, mods and config; `instance.py` refuses an install or a stage save there), a running game of yours, a shared server
+  (`/opt/factorio`) or its slots, or UDP port 27200, where your own serf app listens. Test servers never open Lua UDP
+  on 27200, and each is stopped by its own PID.
+
+The real app can talk to a test server too, over RCON only, so it never touches your app's UDP 27200:
+
+```
+.venv/bin/python scripts/instance.py start 62 /tmp/serf-test/test.zip      # prints rcon_port and password_file
+.venv/bin/python -m jev.cli play --rcon 127.0.0.1:27162 --password-file server/instances/62/rcon-password --no-think
+.venv/bin/python scripts/instance.py stop 62
+```
+
+The mod's `chat` op (RCON only) injects a line as if a player said it; `@serf help` is answered by code, with no model
+call, and every line the serf says lands in its log (`~/.local/state/jev/<time>/actor.jsonl`, kind `say`).
 
 ## Encoding lab
 
