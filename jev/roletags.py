@@ -3,7 +3,7 @@
 The role word follows `serf:` with no space, any case, and ends at whitespace or the end of the text; anything after
 it is free text for people (`serf:mall main mall`). `serf:mallard` is not a mall. Only `mall` means something so far:
 the containers and machine outputs within MALL_RADIUS tiles of a `serf:mall` tag are the mall, and getting items
-looks there first (Runner.from_malls).
+looks there right after what logistic robots can bring (Runner.from_malls).
 
 Tags are read with the mod's `tags` op, at most once a minute per planet, and nothing in a tag's text or position can
 break getting items: odd tags are skipped.
@@ -210,8 +210,9 @@ def planner_words(malls: list[dict]) -> str:
     return ("\n\nMalls (map tags whose text starts with serf:mall; a mall is every chest and machine output within "
             f"{MALL_RADIUS} tiles of its tag, wherever it is on this planet, and it's there for you to take from):\n"
             + "\n".join(lines)
-            + "\nGet items from a mall first: a fetch or craft step, and a plan's own item gathering, already look in "
-            "the malls first at any distance, and take x y from a mall chest works too. Don't plan mine steps, or "
+            + "\nGet items from a mall before other chests, crafting or mining: a fetch or craft step, and a plan's own "
+            "item gathering, already ask logistic robots first (when a network near you holds the item) and then look "
+            "in the malls at any distance, and take x y from a mall chest works too. Don't plan mine steps, or "
             "crafting from plates, for anything a mall holds. For something a mall makes but has run out of, a fetch "
             "of it waits at that mall for its output before mining anything: prefer that to mining, and mine only "
             "as the last resort.")

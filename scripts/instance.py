@@ -8,7 +8,8 @@ save is *copied* in; the original in <install>/saves is never written.
 The install (binary + data folder) is server/factorio in the repo, unless FACTORIO_SERF_INSTALL names another one,
 e.g. a Steam copy of Factorio. Only the install's bin/ and data/ (and, for a named stage or "live" mods, its own
 saves/ and mods/) are read. A player's own Factorio data folder (~/.factorio, the Steam snap's ~/.factorio: their
-saves, mods and config) is never read or written; every server runs on its own config.ini, write-data and mods.
+saves, mods and config; on a Mac ~/Library/Application Support/factorio) is never read or written; every server runs
+on its own config.ini, write-data and mods.
 A test server never opens Lua UDP on 27200 (the live serf app's port) and is stopped only by its own PID.
 
     scripts/instance.py start 1 crew-e2e4      # start instance 1 from that stage; prints host/port/password file
@@ -47,7 +48,8 @@ INSTALL = Path(os.environ["FACTORIO_SERF_INSTALL"]).expanduser() if os.environ.g
 BIN = INSTALL / "bin/x64/factorio"
 # A player's own Factorio data folders (saves, mods, config): never read, never written, never a fallback.
 PLAYER_DATA = [Path.home() / ".factorio", Path.home() / "snap/steam/common/.factorio",
-               Path.home() / ".var/app/com.valvesoftware.Steam/.factorio"]
+               Path.home() / ".var/app/com.valvesoftware.Steam/.factorio",
+               Path.home() / "Library/Application Support/factorio"]  # (the last: a Mac's)
 LIVE_UDP_PORT = 27200  # the live serf app's Lua UDP port; a test server never opens it
 INSTANCES = ROOT / "server/instances"
 MOD_SRC = ROOT / "mod/factorio-serf"

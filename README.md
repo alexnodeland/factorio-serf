@@ -29,9 +29,10 @@ Every player who wants a serf does this on their own computer:
 1. Install [Claude Code](https://claude.com/claude-code) and log in with your own Claude account.
 2. Install the app (Python 3.10 or newer and [pipx](https://pipx.pypa.io)):
    `pipx install git+https://github.com/alexnodeland/factorio-serf`
-3. Download the mod from this fork's [releases](https://github.com/alexnodeland/factorio-serf/releases) (0.4.3; the
-   mod portal has only 0.4.0, without this fork's features) and put the zip, still zipped, in Factorio's `mods`
-   folder. Everyone in a game needs the same version. In Steam, set Factorio's launch options to
+3. Download the mod from this fork's [releases](https://github.com/alexnodeland/factorio-serf/releases) (0.4.3, or
+   the 0.4.5 pre-release, not yet tried on a Mac, for `/serf add` with a model and a profile and one-call belt
+   lookups; the mod portal has only 0.4.0, without this fork's features) and put the zip, still zipped, in Factorio's
+   `mods` folder. Everyone in a game needs the same version. In Steam, set Factorio's launch options to
    `--enable-lua-udp 27200`.
 4. Start Factorio and load or join a game with Serf on. Run `serf`, then type `/serf add` in the game chat.
 
@@ -78,15 +79,17 @@ to about 125 tiles). It only takes items; it never moves, turns or removes a bel
 
 **Role tags** tell the serfs what a place is for: a map tag whose text starts with `serf:` and a role word (any
 case; words after it are notes for people, `serf:mall main mall`). `serf:mall` marks a mall: every container and
-machine output within 48 tiles of the tag. When a serf needs items it goes to the malls on its planet first, every
-one of them, nearest first, however far away they are, and hand-crafts what they don't hold from the ingredients they do. When the
-nearest mall is more than 100 tiles off and what it carries covers 40% or more of the need, it crafts that much from
-its pockets first. A mall that holds none of what's needed costs no trip. Then it gets the rest the usual way
-(robots, the chests near where it's working, hand-crafting). It would rather wait than mine: before it mines
-anything for an item a mall makes (a machine in the mall has that recipe set), and before any fetch, craft or stocking
-gives up on such an item, it goes to that mall and waits up to 3 minutes, taking the output as it comes, and says in
-chat what it's waiting for. Only then does it mine (or report the item short), and it says so. A mall that doesn't make the item is no reason to wait, and a mall that gave nothing in its 3 minutes isn't waited
-on again for that item for 5 minutes. Tags are read at most once a minute, and other `serf:` words mean nothing yet.
+machine output within 48 tiles of the tag. When a serf needs items, robots come first: when a logistic network it
+stands in (or is within 40 tiles of) holds them, robots bring them and it walks nowhere. Then it goes to the malls on
+its planet, every one of them, nearest first, however far away they are, and hand-crafts what they don't hold from
+the ingredients they do. When the nearest mall is more than 100 tiles off and what it carries covers 40% or more of
+the need, it crafts that much from its pockets first. A mall that holds none of what's needed costs no trip. Then it
+gets the rest the usual way (the chests near where it's working, hand-crafting). It would rather wait than mine:
+before it mines anything for an item a mall makes (a machine in the mall has that recipe set), and before any fetch,
+craft or stocking gives up on such an item, it goes to that mall and waits up to 3 minutes, taking the output as it
+comes, and says in chat what it's waiting for. Only then does it mine (or report the item short), and it says so. A
+mall that doesn't make the item is no reason to wait, and a mall that gave nothing in its 3 minutes isn't waited on
+again for that item for 5 minutes. Tags are read at most once a minute, and other `serf:` words mean nothing yet.
 With no `serf:mall` tag nothing changes. This needs no new mod.
 
 It also answers game questions from this game's own recipes and the Factorio wiki: `@serf how do I make plastic?`,
@@ -233,15 +236,16 @@ export FACTORIO_SERF_INSTALL=~/.local/share/Steam/steamapps/common/Factorio   # 
 
 - **The variable:** only the install's `bin/` and `data/` are used. Unset, everything is as before (`server/factorio`).
 - **newstage:** writes a new map to the path you give it, so no save of yours is needed or touched. `queue` and `abort`
-  need nothing on the map; most other checks build near spawn, and some need the crew-test stage (Alex's server only).
+  need nothing on the map; most other checks build near spawn, and some need the crew-test stage, a save that isn't in this repo.
 - **The try-outs:** `mallfar`, `mallpart`, `mallplanner`, `mallwait` (malls, `serf:mall` tags) and `beltfar`,
   `beltnone` (grabbing off belts with `belt_search`) build their own fixture far from spawn and run on a newstage map,
   with no model calls. `mallwait` waits out the real 3-minute mall wait, so it takes about 4 minutes.
 - **The slots:** instance K is its own folder `server/instances/K` (git-ignored), game port 34200+K and RCON 27100+K on
   127.0.0.1, with a random password. Use slots 60-99, at most two at a time (61 and 62 on a desktop), and never two
   runs on one slot: starting a slot stops whatever server holds it.
-- **Never point them at:** your own Factorio data folder (`~/.factorio`, or `~/snap/steam/common/.factorio` for snap
-  Steam: your saves, mods and config; `instance.py` refuses an install or a stage save there), a running game of yours, a shared server
+- **Never point them at:** your own Factorio data folder (`~/.factorio`, `~/snap/steam/common/.factorio` for snap
+  Steam, or `~/Library/Application Support/factorio` on a Mac: your saves, mods and config; `instance.py` refuses an
+  install or a stage save there), a running game of yours, a shared server
   (`/opt/factorio`) or its slots, or UDP port 27200, where your own serf app listens. Test servers never open Lua UDP
   on 27200, and each is stopped by its own PID.
 

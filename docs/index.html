@@ -602,7 +602,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
         <p>Put the zip, still zipped, in Factorio's <code>mods</code> folder, and take out any other serf zip. Everyone in a game needs the same version.</p>
         <div class="dl">
           <a class="btn go" href="https://github.com/alexnodeland/factorio-serf/releases/download/mod-0.4.3/factorio-serf_0.4.3.zip">Mod 0.4.3</a>
-          <a class="btn" href="https://github.com/alexnodeland/factorio-serf/releases/tag/mod-0.4.4">0.4.4 for Macs (untested)</a>
+          <a class="btn" href="https://github.com/alexnodeland/factorio-serf/releases/tag/mod-0.4.5">0.4.5 pre-release (untested)</a>
         </div>
         <ul class="paths">
           <li>Windows: <code>%APPDATA%\Factorio\mods</code></li>
@@ -666,7 +666,9 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
     <li>Say more while it works (<code>@serf make it 40</code>) and it changes the running job.</li>
   </ul>
   <h4>Where it gets materials</h4>
-  <p>Like a player in a bot base. In or near a logistic network with robots that holds the items, robots bring them. Otherwise it walks to chests, and it hand-crafts only what isn't stored on its planet.</p>
+  <p>Like a player in a bot base. In or near a logistic network with robots that holds the items, robots bring them. Next come your malls, then other chests, and it hand-crafts only what isn't stored on its planet. When storage can't supply an item, it grabs it off any belt carrying it up to 128 tiles away. It only takes items and never changes a belt.</p>
+  <h4>Malls</h4>
+  <p>Put a map tag whose text starts with <code>serf:mall</code> in the middle of a mall (<code>serf:mall main mall</code>: the words after it are for people). Every chest and machine output within 48 tiles of the tag is the mall. After robots, serfs take from the malls on their planet first, however far away. For an item a mall makes but has run out of, a serf waits there up to 3 minutes before it mines, and says so in chat.</p>
 </article>
 
 <article class="chapter" id="ask">
@@ -696,9 +698,11 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
   <p>Each <code>/serf add</code> brings in one more, up to the server's cap (2 unless the host changes it). One <code>serf</code> app runs them all.</p>
   <ul>
     <li><code>/serf add miner</code> names it as it arrives. A name stays: to rename one, remove it and add it again.</li>
+    <li><code>/serf add bob sonnet builder</code> also picks its model and profile, in either order (mod 0.4.5).</li>
     <li><code>@miner ...</code> talks to that one.</li>
     <li><code>@serf ...</code> talks to the one you talked with last. If that one is busy, a new order goes to a free one.</li>
-    <li><code>@all ...</code> talks to all of them.</li>
+    <li><code>@mine ...</code> or <code>@team ...</code> talks to all of them.</li>
+    <li><code>@all ...</code> talks to all of them too, and to one serf of each other player when messaging allows (see <a href="#messaging">Serfs talking</a>).</li>
   </ul>
   <h4>Coming and going</h4>
   <p><code>/serf leave</code> sends one out of the game with its items, and <code>/serf join</code> brings it back next to you. <code>/serf remove</code> sends it away for good and gives you its items. <code>/serf list</code> shows who's in the world and whose they are.</p>
@@ -707,7 +711,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
 
 <article class="chapter" id="profiles">
   <h3>Profiles</h3>
-  <p>A profile gives a serf a role: instructions its planner reads alongside its own, like a system prompt. It shapes what a serf favours and never makes one turn down your order. A serf named like a profile starts with it.</p>
+  <p>A profile gives a serf a role: instructions its planner reads alongside its own, like a system prompt. It shapes what a serf favours and never makes one turn down your order. A serf named like a profile starts with it, or name one as you add it: <code>/serf add bob builder</code> (mod 0.4.5).</p>
   <div class="roles">
     <div class="role">
       <svg viewBox="-32 -32 64 64" aria-hidden="true"><circle r="30" fill="#2B2722"/><g transform="translate(-2 4)"><use href="#serf-body"/></g><g transform="translate(14 -10) rotate(35)"><rect x="-2.5" y="-4" width="5" height="22" rx="2" fill="#9A6B3C"/><rect x="-9" y="-10" width="18" height="8" rx="2" fill="#B9C2CB"/></g></svg>
@@ -763,7 +767,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
         <text x="160" y="22" fill="#B5AB98" font-size="12" font-family="Barlow">theirs</text>
       </svg>
       <h5>@serf messaging anyone</h5>
-      <p>Other players and their serfs can ask too: notes and jobs, which run after your own orders.</p>
+      <p>Other players and their serfs can ask too: notes, questions, and jobs that run after your own orders.</p>
     </div>
     <div class="mode">
       <svg viewBox="0 0 220 110" aria-hidden="true">
@@ -779,6 +783,8 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
     </div>
   </div>
   <p>With <code>anyone</code>, a player who names one of your serfs asks it for work. They can change or stop only what they asked for, and they hear in chat how it ended.</p>
+  <p>A question from another player, or from their serf, is answered in a separate conversation that can only look around and reply, so a question can't make your serf act. Their serf gets the answer as a note.</p>
+  <p>Your <code>@all ...</code> also goes to one serf of each other player, as a job after their own orders, when their setting lets it in. <code>@all stop</code> tells those serfs to drop what you asked for. Settings, profile and help lines stay with your own serfs.</p>
   <div class="note"><strong>For your serfs and a friend's to message each other,</strong> both of you need <code>@serf messaging anyone</code>, and your friend needs this app (it has messaging). When your setting turns another player's serf away, you hear about it privately, once an hour per player.</div>
   <div class="note warn"><strong>Serfs never read each other's chat.</strong> A serf's chat line is printed for players only. To reach a serf, its planner uses a message; you can always talk to the other player.</div>
   <p>Limits keep it from running up your usage: a serf working on another's request can't pass work on, each serf sends only a few messages every ten minutes, and only a few requests can be open at once.</p>
@@ -832,7 +838,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
   <h4>Joining a friend's game says the mods don't match</h4>
   <p>Use the exact zip the host uses. Factorio's sync downloads from the mod portal, which has only the original 0.4.0, so it can't fetch this mod and may switch yours off. After a sync, check that the serf mod is still on in the Mods menu.</p>
   <h4>On a Mac, looks around a busy base time out</h4>
-  <p>macOS won't send a UDP packet over 9 KB, and mods before 0.4.4 send big replies in bigger packets. The app tells you in chat when this applies. Mod 0.4.4 fixes it, though it hasn't been tested in a game yet, and everyone in the game needs it. Until then, running this in Terminal and restarting Factorio should get the replies through. It lasts until the Mac restarts.</p>
+  <p>macOS won't send a UDP packet over 9 KB, and mods before 0.4.4 send big replies in bigger packets. The app tells you in chat when this applies. Mod 0.4.4 fixes it, and 0.4.5 includes the fix, though neither has been tested in a game on a Mac yet, and everyone in the game needs the same one. Until then, running this in Terminal and restarting Factorio should get the replies through. It lasts until the Mac restarts.</p>
   <div class="copyline"><code>sudo sysctl -w net.inet.udp.maxdgram=65535</code><button class="copy" type="button">Copy</button></div>
   <h4>A friend's serfs can't reach mine</h4>
   <p>Both of you need <code>@serf messaging anyone</code>, and the friend needs this app. Serfs talking in chat don't count: they never read each other's lines.</p>
@@ -870,7 +876,9 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
       <li><strong>Profiles</strong>: builder, miner, defender, ops, and your own.</li>
       <li><strong>Serfs that message each other</strong>, with your choice of who may: your own, anyone, or no one.</li>
       <li><strong><code>@serf help</code></strong> in chat, and a fuller <code>/serf help</code>.</li>
-      <li><strong>Macs get big replies</strong> with mod 0.4.4.</li>
+      <li><strong>Malls</strong> marked with a <code>serf:mall</code> map tag, and belts up to 128 tiles away, as places to take items from.</li>
+      <li><strong><code>/serf add bob sonnet builder</code></strong> picks a serf's model and profile as it arrives.</li>
+      <li><strong>Macs get big replies</strong> with mod 0.4.4 or later.</li>
     </ul>
   </div>
 </section>
@@ -1112,7 +1120,9 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
     ["Orders", [
       ["@serf <what to do>", "Your serf, or the one you talked with last. A free one if that one is busy."],
       ["@miner <what to do>", "One serf, by name."],
-      ["@all <what to do>", "All of your serfs."],
+      ["@mine <what to do>", "All of your serfs. @team works too."],
+      ["@all <what to do>", "All of your serfs, plus one of each other player's when messaging allows."],
+      ["@all stop", "Stops yours; other players' serfs drop what you asked them for."],
       ["stop", "Drops everything it's doing and everything queued."],
       ["@serf cancel #3", "Drops one order, whoever asked for it."],
       ["@serf red science stopped at [gps]", "Finds the fault and fixes it."],
@@ -1133,6 +1143,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
     ]],
     ["/serf commands", [
       ["/serf add [name]", "Brings in a serf, or one more. Named like a profile, it takes that role."],
+      ["/serf add bob sonnet builder", "Picks its model and profile too, in either order (mod 0.4.5)."],
       ["/serf remove [name]", "Sends yours away. You get its items."],
       ["/serf leave [name]", "It leaves the game, keeping its items."],
       ["/serf join [name]", "It comes back next to you."],
@@ -1156,8 +1167,11 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
     ["Messaging between serfs", [
       ["@serf messaging", "Says who can message your serfs now."],
       ["@serf messaging own", "Your serfs, with each other (the default)."],
-      ["@serf messaging anyone", "Other players and their serfs too, after your orders."],
+      ["@serf messaging anyone", "Other players and their serfs too: notes, questions, and jobs after your orders."],
       ["@serf messaging off", "No messages between serfs."],
+    ]],
+    ["Map tags", [
+      ["serf:mall main mall", "Marks a mall: everything within 48 tiles. Serfs take from it after robots."],
     ]],
     ["Settings and help", [
       ["@serf settings", "Shows your models and effort."],
