@@ -10,8 +10,11 @@ local link = {}
 
 local FEED_KEEP = 600
 local ONLINE_TICKS = 60 * 20
-local CHUNK = 60000 -- bytes of body per UDP packet (localhost datagrams top out near 64 KB)
-local MAX_PARTS = 64
+-- Bytes of body per UDP packet we send. macOS sends no datagram bigger than the socket's send buffer, 9216 bytes by
+-- default (net.inet.udp.maxdgram), and Factorio leaves it there: bigger replies never left a Mac ("Sendto failed:
+-- Message too long" in factorio-current.log; 12-16: 28 scans in two hours). 8000 plus the header stays under it.
+local CHUNK = 8000
+local MAX_PARTS = 64 -- of a request we receive (the app sends up to 60000 bytes a packet)
 
 function link.init()
   storage.feed = storage.feed or {}
@@ -109,9 +112,9 @@ local function cut(s, i0)
 end
 
 -- Big replies go out a few packets per tick: a burst larger than the app's socket buffer (208 KB on a default
--- Linux) would be dropped. The queue is per machine like the socket; send_udp is a no-op on every machine but the
--- one that owns the socket, so the queue never affects game state.
-local PER_TICK = 3
+-- Linux) would be dropped. 8 packets of 8000 bytes is 64 KB a tick. The queue is per machine like the socket;
+-- send_udp is a no-op on every machine but the one that owns the socket, so the queue never affects game state.
+local PER_TICK = 8
 local outbox = {}
 
 local function flush()

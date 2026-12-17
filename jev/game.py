@@ -58,6 +58,7 @@ class Game:
         self.tick = 0
         self.last_poll = 0.0
         self.hub: "Hub | None" = None  # the one poll loop, when this is one of several serfs' views (it polls for all)
+        self.big_replies_lost = False  # an older mod on a Mac: replies over 9 KB never arrive (jev/udp.py)
         self.away = False  # a player sent the character away (/serf leave); /serf join brings it back
         self.surface: str | None = None  # the character's planet, from its last self report or hop
         # a player's own app (UDP): that player's name and this app's client id ("p<index>"), from the first poll;
@@ -79,6 +80,11 @@ class Game:
         except RconError as e:
             if op not in LOOKUPS or "no reply" not in str(e):
                 raise
+            src = self.hub or self
+            if self.big_replies_lost and src.last_poll and time.time() - src.last_poll < 3:
+                # the game answers polls, and this Mac loses an older mod's big replies: asked again, it's lost again
+                raise RconError(f"no reply to {op} while the game answers: likely too big to reach this Mac (serf "
+                                "mod 0.4.4 fixes it)") from e
             # a lost packet (the polls still get answers: ask again at once) or a paused game (a menu, a save, a
             # player joining: ask again when it runs)
             log.warning("no reply to %s; asking again once the game answers", op)

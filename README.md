@@ -33,6 +33,12 @@ Every player who wants a serf does this on their own computer:
 The app talks only to your own game, on your own Claude login, and drives only the serfs you added: in multiplayer
 each player brings their own. The server needs the mod and nothing else.
 
+On a Mac, use serf mod 0.4.4 or later. macOS won't send a UDP packet over 9 KB, and older mods send the game's
+big replies (looks around a busy base) in bigger packets, so those never reach the app. If the game runs an older
+mod, the app tells you so in chat. Until everyone in the game has 0.4.4, running
+`sudo sysctl -w net.inet.udp.maxdgram=65535` in Terminal and restarting Factorio should get them through (it lasts
+until the Mac restarts).
+
 From a checkout of this repo (for working on it): link `mod/factorio-serf` into your Factorio mods folder, start
 Factorio with `--enable-lua-udp 27200`, then run:
 
