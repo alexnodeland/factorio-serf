@@ -2285,6 +2285,8 @@ class Actor(FastPaths):
         once, to this app's player, with the fix; and a lookup lost that way fails at once instead of being asked
         again (12-16: each lost scan was asked twice, a minute gone)."""
         from .udp import UdpCrew, drops_big_replies
+        if not hasattr(self, "mod_version"):  # ping failed: nothing known about the mod
+            return
         if "small_packets" in self.mod_features or not isinstance(self.g.crew, UdpCrew) or not drops_big_replies():
             return
         self.g.big_replies_lost = True

@@ -2727,9 +2727,15 @@ def test_udp_packets_fit_a_mac():
                 head, _, body = data.partition(b"\n")
                 _, rid, i, n = head.decode().split()
                 if i == n:
-                    op = "slow" if b'"op":"slow"' in body else "any"
+                    op = "slow" if b'"op":"slow"' in body else "big" if b'"op":"big"' in body else "any"
                     reply = (f"CC1 {rid} 1 1\n".encode() + _j.dumps({"ok": True, "data": {"got": len(body)}}).encode())
-                    if op == "slow":
+                    if op == "big":  # like mod 0.4.4: 8000-byte parts (here out of order, one twice)
+                        whole = _j.dumps({"ok": True, "data": {"text": "é漢🚂" * 6000}}).encode()
+                        parts = [whole[k:k + 8000] for k in range(0, len(whole), 8000)]
+                        order = list(range(len(parts)))[::-1] + [0]
+                        for k in order:
+                            srv.sendto(f"CC1 {rid} {k + 1} {len(parts)}\n".encode() + parts[k], addr)
+                    elif op == "slow":
                         loop.call_later(0.3, srv.sendto, reply, addr)
                     else:
                         srv.sendto(reply, addr)
@@ -2750,13 +2756,15 @@ def test_udp_packets_fit_a_mac():
             c.chunk = 60000
             r4 = (await slow).get("got", 0) > 0  # the call already waiting got its reply
             r5 = (await c.call("ping", timeout=3)).get("got", 0) > 0  # and the link still works
-            return [r1, r2, r3, r4, r5]
+            r6 = (await c.call("big", timeout=3)).get("text") == "é漢🚂" * 6000  # a reply in parts, rebuilt whole
+            return [r1, r2, r3, r4, r5, r6]
         finally:
             loop.remove_reader(srv.fileno())
             await c.close()
             srv.close()
     got = _a.run(run())
-    check("big requests reach the game from a Mac; a packet too big fails only its own call", all(got), got)
+    check("big requests reach the game from a Mac; a packet too big fails only its own call; a reply in parts (out "
+          "of order) comes back whole", all(got), got)
 
 
 def test_old_mod_on_a_mac():
@@ -2815,6 +2823,15 @@ def test_old_mod_on_a_mac():
         r4 = False
     except RconError as e:
         r4 = g.crew.calls == 1 and "too big" in str(e) and crash_reason(e) == str(e)
+    tells.clear()  # a ping that failed says nothing about the mod: no tip
+    unknown = SimpleNamespace(mod_features=set(), g=SimpleNamespace(crew=udp.UdpCrew(), hub=SimpleNamespace(),
+                                                                    big_replies_lost=False, call=call))
+    udp.drops_big_replies = lambda: True
+    try:
+        _a.run(Actor._check_big_replies(unknown))
+    finally:
+        udp.drops_big_replies = real
+    r4 = r4 and not tells and not unknown.g.big_replies_lost
     return_ok = [r0, r1, r2, r3, r4]
     check("an old mod on a Mac: one tip to the player, and a lost big reply fails at once, saying why",
           all(return_ok), return_ok)

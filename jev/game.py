@@ -83,8 +83,8 @@ class Game:
             src = self.hub or self
             if self.big_replies_lost and src.last_poll and time.time() - src.last_poll < 3:
                 # the game answers polls, and this Mac loses an older mod's big replies: asked again, it's lost again
-                raise RconError(f"a reply from the game was too big to reach this Mac ({op}; serf mod 0.4.4 fixes "
-                                "it)") from e
+                raise RconError(f"no reply to {op} while the game answers: likely too big to reach this Mac (serf "
+                                "mod 0.4.4 fixes it)") from e
             # a lost packet (the polls still get answers: ask again at once) or a paused game (a menu, a save, a
             # player joining: ask again when it runs)
             log.warning("no reply to %s; asking again once the game answers", op)
