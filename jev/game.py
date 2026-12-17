@@ -22,6 +22,14 @@ SURFACE_OPS = {"query", "audit", "alerts", "vitals", "ghosts", "blockers", "diag
 GPS = re.compile(r"\[gps=\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]")  # [gps=x,y]: no planet named
 
 
+# Lookups (they change nothing in the world): one that gets no answer is asked again once the game answers polls
+# again, instead of failing the order it was for (12-16: one scan reply that never came failed a whole order).
+LOOKUPS = frozenset({"ping", "list", "observe", "ghosts", "blockers", "alerts", "vitals", "blueprint_info", "network",
+                     "calc", "find_space", "sources", "check", "self", "nearby", "power_check", "map", "find", "stored",
+                     "trace", "pipes", "world", "recipes", "techs", "production", "query", "scan", "inspect",
+                     "belt_items", "progress", "marks"})
+
+
 def serf_name(asked: str | None, player: str, taken: set[str]) -> str:
     """The name for a new serf: what the player asked for, else "serf", else "<player>-serf" (then -2, -3...).
     `taken` is every name in use, the asking app's own serfs included."""
@@ -49,6 +57,7 @@ class Game:
         self._task: asyncio.Task | None = None
         self.tick = 0
         self.last_poll = 0.0
+        self.hub: "Hub | None" = None  # the one poll loop, when this is one of several serfs' views (it polls for all)
         self.away = False  # a player sent the character away (/serf leave); /serf join brings it back
         self.surface: str | None = None  # the character's planet, from its last self report or hop
         # a player's own app (UDP): that player's name and this app's client id ("p<index>"), from the first poll;
@@ -65,10 +74,30 @@ class Game:
     async def call(self, op: str, timeout: float = 30, **kw):
         if op in SURFACE_OPS and "surface" not in kw and self.surface:
             kw["surface"] = self.surface
-        r = await self.crew.call(op, timeout=timeout, **kw)
+        try:
+            r = await self.crew.call(op, timeout=timeout, **kw)
+        except RconError as e:
+            if op not in LOOKUPS or "no reply" not in str(e):
+                raise
+            # a lost packet (the polls still get answers: ask again at once) or a paused game (a menu, a save, a
+            # player joining: ask again when it runs)
+            log.warning("no reply to %s; asking again once the game answers", op)
+            await self.answering()
+            r = await self.crew.call(op, timeout=timeout, **kw)
         if op == "hop" and isinstance(r, dict) and r.get("surface"):
             self.surface = r["surface"]
         return r
+
+    async def answering(self, limit: float = 900) -> bool:
+        """Until the game answers polls again: at once after a lost packet, when it runs again after a pause (up to
+        `limit` seconds). False if it didn't, or nothing polls (then there's nothing to wait for)."""
+        src = self.hub or self
+        t0 = time.time()
+        while src.last_poll and time.time() - t0 < limit:
+            if time.time() - src.last_poll < 3:
+                return True
+            await asyncio.sleep(1)
+        return False
 
     async def start(self, spawn: bool = True, **spawn_args) -> None:
         """Spawn (or take over) the character. Over RCON pass client="rcon" (the default); over UDP the mod sets
@@ -349,6 +378,7 @@ class Hub:
     def view(self, name: str) -> Game:
         g = Game(self.crew, name, self.poll_secs, self.idle_when_empty)
         g.you, g.client, g.tick, g.players, g.empty = self.you, self.client, self.tick, self.players, self.empty
+        g.hub = self
         self.views.append(g)
         return g
 

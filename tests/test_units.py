@@ -2646,6 +2646,61 @@ def test_help_in_chat():
     check("@serf help: the list once, no model call, owner only, and it covers what was added", all(got), got)
 
 
+def test_lost_lookup_asked_again():
+    """A lookup with no reply is asked again once the game answers polls (a lost packet: at once; a paused game: when
+    it runs again); a change to the world isn't; an order that fails on an error says why."""
+    import asyncio as _a
+    from types import SimpleNamespace
+    from jev.actor import crash_reason
+    from jev.game import Game
+    from jev.rcon import RconError
+
+    class Crew:
+        def __init__(self, lose):
+            self.lose, self.calls = lose, []
+
+        async def call(self, op, timeout=30, **kw):
+            self.calls.append(op)
+            if self.lose:
+                self.lose -= 1
+                raise RconError(f"no reply to {op} in {timeout:.0f}s (game paused or closed?)")
+            return {"ok": op}
+
+    async def run():
+        hub = SimpleNamespace(last_poll=time.time())
+        g = Game(Crew(1), "miner")
+        g.hub = hub
+        r1 = await g.call("scan", radius=18) == {"ok": "scan"} and g.crew.calls == ["scan", "scan"]
+        g2 = Game(Crew(1), "miner")
+        g2.hub = hub
+        try:
+            await g2.call("act", actions=[])
+            r2 = False
+        except RconError:
+            r2 = g2.crew.calls == ["act"]  # (not again: it may have happened)
+        hub.last_poll = time.time() - 60  # paused: polls aren't answered
+        g3 = Game(Crew(1), "miner")
+        g3.hub = hub
+
+        async def resume():
+            await _a.sleep(1.2)
+            hub.last_poll = time.time()
+        t0 = time.time()
+        _, out = await _a.gather(resume(), g3.call("self"))
+        r3 = out == {"ok": "self"} and time.time() - t0 >= 1.0
+        g4 = Game(Crew(2), "miner")  # nothing polls (a bare link): asked again at once, then the error
+        try:
+            await g4.call("scan")
+            r4 = False
+        except RconError:
+            r4 = g4.crew.calls == ["scan", "scan"]
+        r5 = crash_reason(RconError("no reply to scan in 30s")).startswith("the game stopped answering")
+        return [r1, r2, r3, r4, r5]
+    got = _a.run(run())
+    check("a lost lookup is asked again when the game answers (not a change); a crashed order gets a reason",
+          all(got), got)
+
+
 def test_profile_commands_parse():
     from jev.profiles import parse_command as p
     cases = [
