@@ -334,7 +334,8 @@ class Runner:
         self._minable: dict = {}  # (surface, item) -> (time, can it be mined near the serf)
         self.boxed_in = ""  # set when the character is shut in and couldn't get out: added to no-path failures
         from .roletags import RoleTags
-        self.roletags = RoleTags()  # serf:mall tags (read at most once a minute): where getting items looks first
+        self.roletags = RoleTags()  # serf:mall tags (read at most once a minute): where getting items looks after robots
+        self.mall_gave = False  # whether from_malls' last items came from a mall (else robots brought them)
         self._mall_trip = None  # (where it was, the malls) after a mall trip that left items short
         self._mall_gave_up: dict = {}  # item -> when a wait at a mall for it ran out (time.monotonic)
         self.mod_features: set | None = None  # what the mod's ping lists (None: not asked yet); the actor may set it
@@ -656,16 +657,21 @@ class Runner:
                 self._ingredient_tree(ing, depth + 1, seen)
         return seen
 
-    async def from_malls(self, need: dict) -> dict:
-        """Get items from the malls (serf:mall map tags), before any other source. `need` is {item: total wanted in
-        the pockets}. For each item still short:
+    async def from_malls(self, need: dict, robots: bool = True) -> dict:
+        """Get items from the malls (serf:mall map tags), after robots and before any other source. `need` is
+        {item: total wanted in the pockets}. For each item still short:
+          0. robots (`robots`; stock asks them itself, just before): when a network the serf is in or near has
+             logistic robots and holds the item, they bring it, so no walk to a mall (Alex, 17 Dec: robots first,
+             then the malls);
           1. pockets: when the nearest mall is over POCKET_FAR tiles away and what's carried could hand-craft at
              least POCKET_SHARE of what's short, hand-craft that much;
           2. every mall, nearest first, at any distance on this planet: take what it holds;
           3. hand-craft the rest from ingredients taken from the malls.
-        A mall that holds none of what's needed costs no trip (it's looked up first). With no mall, nothing happens.
-        The caller then goes on the usual way (robots, other chests, hand-crafting). Returns {item: how many more of
-        it the pockets now hold} ({} when the malls gave nothing)."""
+        A mall that holds none of what's needed costs no trip (it's looked up first). With no mall, nothing happens
+        (robots aren't asked here either). The caller then goes on the usual way (other chests, hand-crafting).
+        Returns {item: how many more of it the pockets now hold} ({} when robots and the malls gave nothing);
+        `self.mall_gave` says whether any of it came from a mall."""
+        self.mall_gave = False
         try:
             need = {str(i): int(n) for i, n in (need or {}).items() if int(n) > 0}
         except (TypeError, ValueError):
@@ -688,6 +694,16 @@ class Runner:
         if not short:
             return {}
         t0 = time.time()
+        # 0. robots, where a network near the serf holds the items: no walk to a mall for what they can bring
+        if robots and await self.robots_bring(short):
+            inv = dict(await self.refresh_inventory())
+            short = {i: n for i, n in need.items() if inv.get(i, 0) < n}
+            if not short:
+                got = {i: inv.get(i, 0) - start.get(i, 0) for i in need if inv.get(i, 0) > start.get(i, 0)}
+                self.log_fn({"t": t0, "kind": "malls", "need": need, "got": got, "malls": len(malls),
+                             "by": "robots", "secs": round(time.time() - t0, 1)})
+                return got
+        after_robots = dict(inv)
         walk = 240 + malls[-1]["d"] / 4  # a take walks there first
 
         def kept(item):  # what the pockets can spare for crafting `item`: not what the request itself wants
@@ -743,11 +759,16 @@ class Runner:
                     break
             inv = await self.refresh_inventory()
         got = {i: inv.get(i, 0) - start.get(i, 0) for i in need if inv.get(i, 0) > start.get(i, 0)}
+        self.mall_gave = any(inv.get(i, 0) > after_robots.get(i, 0) for i in need)
         self.log_fn({"t": t0, "kind": "malls", "need": need, "got": got, "malls": len(malls),
                      "secs": round(time.time() - t0, 1)})
-        if got and any(inv.get(i, 0) < n for i, n in need.items()):
+        if self.mall_gave and any(inv.get(i, 0) < n for i, n in need.items()):
             self._mall_trip = (pos, malls)  # the rest comes from chests near where it was, not near the mall
         return got
+
+    def _mall_source(self) -> str:
+        """Where from_malls' items came from, for a step's result."""
+        return "from the mall" if getattr(self, "mall_gave", False) else "robots brought them"
 
     async def after_mall(self, need: dict) -> None:
         """After a mall trip that left items short: take the rest from the chests nearest where the serf was before
@@ -931,16 +952,15 @@ class Runner:
         if not short:
             self.log_fn({"t": t0, "kind": "stock", "need": need, "fails": known_short, "secs": 0})
             return known_short
-        # the malls (serf:mall map tags) before anything else
-        if await self.from_malls(short):
+        # robots first where the base has them, then the malls (serf:mall map tags), then chests, then hand-crafting
+        if await self.robots_bring(short):
             inv = await self.refresh_inventory()
             short = {i: n for i, n in short.items() if inv.get(i, 0) < n}
             if not short:
                 self.log_fn({"t": t0, "kind": "stock", "need": need, "fails": known_short,
                              "secs": round(time.time() - t0, 1)})
                 return known_short
-        # robots first where the base has them, then chests, then hand-crafting
-        if await self.robots_bring(short):
+        if await self.from_malls(short, robots=False):  # (robots were just asked)
             inv = await self.refresh_inventory()
             short = {i: n for i, n in short.items() if inv.get(i, 0) < n}
             if not short:
@@ -1141,7 +1161,7 @@ class Runner:
         if await self.from_malls({item: count}):  # the malls (serf:mall map tags) first
             inv = await self.refresh_inventory()
             if inv.get(item, 0) >= count:
-                return {"ok": True, "msg": f"have {inv[item]} {item} (from the mall)"}
+                return {"ok": True, "msg": f"have {inv[item]} {item} ({self._mall_source()})"}
             await self.after_mall({item: count})
         r = await self._act({"op": "fetch", "item": item, "count": count}, timeout=300)
         if r.get("ok"):
@@ -1317,7 +1337,7 @@ class Runner:
         if await self.from_malls({item: total}):
             have = (await self.refresh_inventory()).get(item, 0)
             if have >= total:
-                return {"ok": True, "msg": f"have {have} {item} (from the mall)"}
+                return {"ok": True, "msg": f"have {have} {item} ({self._mall_source()})"}
             await self.after_mall({item: total})
         return None
 

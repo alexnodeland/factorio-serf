@@ -3546,6 +3546,63 @@ def test_mall_every_mall():
     check("every mall: a planet with few tags is read in one call", w3.calls == ["tags"], w3.calls)
 
 
+class _RobotMallWorld(_MallWorld):
+    """_MallWorld with a logistic network around the serf: robots hold `held` and bring a request at once."""
+
+    def __init__(self, clock, chests, tags, held):
+        super().__init__(clock, chests, tags)
+        self.held, self.requested = dict(held), []
+
+    async def run(self, a, timeout=None, **_):
+        if a.get("op") == "configure" and a.get("self"):
+            want = a.get("requests") or {}
+            if want:
+                self.requested.append(dict(want))
+            for i, n in want.items():
+                k = min(self.held.get(i, 0), n - self.inv.get(i, 0))
+                if k > 0:
+                    self.held[i] -= k
+                    self.inv[i] = self.inv.get(i, 0) + k
+            return {"ok": True, "msg": "requests set"}
+        return await super().run(a, timeout)
+
+    async def call(self, op, **kw):
+        if op == "network":
+            self.calls.append(op)
+            return {"at": {"logistic": 1}, "networks": [{"id": 1, "logistic_robots": 20,
+                                                          "item_counts": {i: n for i, n in self.held.items() if n}}]}
+        return await super().call(op, **kw)
+
+
+def test_mall_robots_first():
+    """Robots, then the malls (Alex, 17 Dec): when a network around the serf holds the item, robots bring it and
+    nobody walks to a mall; when it holds none, the mall is used as before; with no mall tag, a fetch or craft step
+    doesn't ask robots (as before malls)."""
+    mall = {"text": "serf:mall", "x": 300.0, "y": 0.0}
+
+    def world(held, tags=(mall,)):
+        return lambda clock: _RobotMallWorld(clock, [{"x": 304.5, "y": 2.5, "items": {"inserter": 50}}],
+                                             list(tags), held)
+    for way, fn in (("ensure", lambda rn: rn.ensure("inserter", 10)),
+                    ("fetch step", lambda rn: rn.run({"do": "fetch", "item": "inserter", "count": 10})),
+                    ("craft step", lambda rn: rn.run({"do": "craft", "recipe": "inserter", "count": 10})),
+                    ("stock", lambda rn: rn.stock({"inserter": 10}))):
+        r, w, _ = _mall_run(world({"inserter": 30}), fn)
+        ok = r == {} if way == "stock" else r.get("ok") and "robots brought them" in str(r.get("msg"))
+        check(f"robots first ({way}): a network around the serf holding the item brings it; the mall 300 tiles off "
+              "isn't touched", ok and w.inv.get("inserter", 0) >= 10 and w.chests[0]["items"]["inserter"] == 50
+              and w.pos == [0.0, 0.0], (way, r, w.inv, w.chests, w.pos))
+        r, w, _ = _mall_run(world({}), fn)
+        ok = r == {} if way == "stock" else r.get("ok") and "from the mall" in str(r.get("msg"))
+        check(f"robots first ({way}): a network holding none of it leaves it to the mall, as before",
+              ok and w.chests[0]["items"]["inserter"] == 40 and not w.requested, (way, r, w.chests, w.requested))
+    r, w, _ = _mall_run(world({"inserter": 30}, tags=()), lambda rn: rn.run({"do": "fetch", "item": "inserter",
+                                                                             "count": 10}))
+    check("robots first: with no mall tag a fetch step asks no robots (as before malls): the chest gives it",
+          r.get("ok") and not w.requested and "network" not in w.calls and w.chests[0]["items"]["inserter"] == 40,
+          (r, w.requested, w.calls))
+
+
 def test_mall_planner_text():
     import asyncio as _a
     from types import SimpleNamespace
