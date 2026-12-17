@@ -2051,6 +2051,11 @@ def test_team_route():
          ({"miner", "builder"}, "other player")),
         ("a profile line with @serf: the serf talked with, not all", r("@serf profiles", two), ({"builder"}, "focus")),
         ("@all profile none: every serf", r("@all profile none", two), ({"miner", "builder"}, "all")),
+        ("@mine: every one of the player's own serfs", r("@mine build gears", two), ({"miner", "builder"}, "all")),
+        ("@team, any case: every one of them", r("@TEAM stop", two), ({"miner", "builder"}, "all")),
+        ("@mineral is not @mine", r("@mineral build gears", two), ({"builder"}, "focus")),
+        ("another player's @mine or @team: not routed as theirs", r("@team build gears", two, speaker="spam"),
+         ({"miner", "builder"}, "other player")),
         ("with several, @serf means any of them, even with one called serf",
          r("@serf build", [Seat("serf"), Seat("miner", touched=990.0)]), ({"miner"}, "focus")),
     ]
@@ -2683,10 +2688,153 @@ def test_help_in_chat():
         await miner._on_chat({"player": "bob", "message": "@miner help"})
         r3 = len(miner.g.said) == n + 1 and miner.g.said[-1].startswith("@bob I'm alex's serf")  # not the list
         r4 = all(x in " ".join(HELP) for x in ("cancel #", "profile new", "messaging own", "anyone", "set effort",
-                                               "/serf add [name]", "@all"))
+                                               "/serf add [name]", "@all", "@mine", "@team", "own serfs"))
         return [r1, r2, r3, r4, not reads]
     got = _a.run(run())
     check("@serf help: the list once, no model call, owner only, and it covers what was added", all(got), got)
+
+
+def test_own_aliases():
+    """@mine and @team (whole words, any case) are orders for every one of the player's own serfs, as @all; another
+    player's @mine or @team creates nothing on them."""
+    import asyncio as _a
+
+    async def run():
+        out = []
+        for line in ("@mine make gears", "@Team make gears"):
+            team, miner, builder, reads = _messaging_team()
+            for a in (miner, builder):
+                await a._on_chat({"player": "alex", "message": line, "_why": "all"})
+            out.append(len(miner.orders) == 1 and len(builder.orders) == 1)
+        team, miner, builder, reads = _messaging_team()
+        for a in (miner, builder):
+            await a._on_chat({"player": "bob", "message": "@mine make gears"})
+            await a._on_chat({"player": "bob", "message": "@team make gears"})
+        out.append(not miner.orders and not builder.orders and not reads)
+        team, miner, builder, reads = _messaging_team()
+        for a in (miner, builder):
+            await a._on_chat({"player": "alex", "message": "@team help"})
+        out.append(len(miner.g.said) + len(builder.g.said) == len(HELP) and not reads)
+        return out
+    from jev.actor import HELP
+    got = _a.run(run())
+    check("@mine and @team: orders for each of the player's own serfs, never from another player; one help list",
+          all(got), got)
+
+
+def test_forward_all():
+    """The owner's @all (messaging anyone) goes on to ONE serf of each other player: an order as work, a stop as a
+    note starting with ALL_STOP; owner-only lines (settings, profiles, help, cancel #, flags) and @mine/@team never
+    do; nothing goes with messaging own or off, or for another player's line."""
+    import asyncio as _a
+    from jev.team import ALL_STOP, forwarded
+    cases = [
+        ("@all build gears", ("work", "build gears")),
+        ("@ALL, build 10 furnaces", ("work", "build 10 furnaces")),
+        ("@mine build gears", None), ("@team stop", None), ("@allx build", None), ("@all", None),
+        ("@all use sonnet", None), ("@all set effort low", None), ("@all help", None),
+        ("@all profile builder", None), ("@all profiles", None), ("@all cancel #3", None),
+        ("@all messaging own", None), ("! @all broke", None),
+    ]
+    bad = [(m, forwarded(m, "alex"), want) for m, want in cases if forwarded(m, "alex") != want]
+    stop = forwarded("@all stop", "alex")
+    check("forwarded: @all orders as work without the @words, owner-only lines and @mine/@team not at all",
+          not bad and stop and stop[0] == "note" and stop[1].startswith(ALL_STOP) and "alex" in stop[1], (bad, stop))
+
+    def sent(team):
+        return [(a.name, kw["to"], kw["kind"], kw["text"]) for a in team.actors.values()
+                for op, kw in a.g.calls if op == "message"]
+
+    async def run():
+        out = {}
+        team, miner, builder, reads = _messaging_team()
+        team.messaging = "anyone"
+        for a in (miner, builder):
+            a.mod_features = {"message"}
+        for line in ("@all build gears", "@all build gears", "@all stop", "@all build gears"):
+            team._route({"player": "alex", "message": line})
+            await _a.sleep(0.05)
+        out["anyone"] = sent(team)
+        team._route({"player": "bob", "message": "@all build gears"})
+        await _a.sleep(0.05)
+        out["guest"] = sent(team) == out["anyone"]
+        for mode in ("own", "off"):
+            team, miner, builder, reads = _messaging_team()
+            team.messaging = mode
+            for a in (miner, builder):
+                a.mod_features = {"message"}
+            team._route({"player": "alex", "message": "@all build gears"})
+            await _a.sleep(0.05)
+            out[mode] = sent(team)
+        return out
+    got = _a.run(run())
+    s = got["anyone"]
+    work1, rest = s[:2], s[2:]
+    check("@all with messaging anyone: work to one serf of each other player, once; a stop note to each; asked again "
+          "after the stop",
+          sorted(t for _, t, k, _ in work1 if k == "work") == ["serf", "visitor"]
+          and all(x == "build gears" for _, _, k, x in work1)
+          and [k for _, _, k, _ in rest] == ["note", "note", "work", "work"]
+          and all(x.startswith(ALL_STOP) for _, _, k, x in rest if k == "note")
+          and all(f == "miner" for f, _, _, _ in s), s)
+    check("@all with messaging own or off, or another player's @all: nothing to other players' serfs",
+          got["guest"] and not got["own"] and not got["off"], got)
+
+
+def test_far_all_stop_received():
+    """Another player's forwarded `@all stop` (a note starting with ALL_STOP, the mod vouching for its player) drops
+    only that player's requests on every serf here: open ones (a running one is stopped), and a failed one still
+    waiting on "keep at it, or leave it?"; the player's own orders, other players' requests and an old failure stay.
+    It counts under messaging own and over the per-player rate, and the serf that brought it hears what was dropped."""
+    import asyncio as _a
+    from jev.actor import Order
+    from jev.team import ALL_STOP, FAR_RATE
+
+    def ev(frm, owner, kind, text, to="miner"):
+        return {"type": "message", "agent": to, "from": frm, "owner": owner, "kind": kind, "text": text}
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+        cancels = []
+
+        async def cancel(reason="", job=None):
+            cancels.append(reason)
+        builder.g.cancel = cancel
+
+        def order(a, i, text, status, via="", asked_by=None, asked_owner=None, ended=0.0):
+            o = Order(i, text, asked_by or "alex", "plan", [])
+            o.status, o.via, o.asked_by, o.asked_owner = status, via, asked_by, asked_owner
+            o.ended_t = ended
+            a.orders.append(o)
+            return o
+        now = time.time()
+        own = order(miner, 1, "build a mall", "working")
+        bob_q = order(miner, 2, "bring iron", "new", "remote", "visitor", "bob")
+        dan_q = order(miner, 3, "bring coal", "new", "remote", "dana", "dan")
+        bob_run = order(builder, 4, "mine stone", "working", "remote", "visitor", "bob")
+        builder.current = bob_run
+        bob_chat = order(builder, 5, "@builder build gears", "new", "player", "bob")
+        bob_failed = order(miner, 6, "build furnaces", "failed", "remote", "visitor", "bob", ended=now - 30)
+        bob_old = order(miner, 7, "build belts", "failed", "remote", "visitor", "bob", ended=now - 3600)
+        team.set_messaging("own")
+        team._far_in["bob"] = [now] * FAR_RATE  # bob's serfs are over the rate
+        await team.receive(ev("visitor", "bob", "note", f"{ALL_STOP}: bob stopped every serf; drop the requests"))
+        notes = [kw for op, kw in miner.g.calls if op == "message"]
+        r1 = all(o.status == "cancelled" for o in (bob_q, bob_run, bob_chat, bob_failed))
+        r2 = (own.status, dan_q.status, bob_old.status) == ("working", "new", "failed")
+        r3 = cancels == ["bob stopped their request"]
+        r4 = (len(notes) == 1 and notes[0]["to"] == "visitor" and "#2" in notes[0]["text"]
+              and "#4 on builder" in notes[0]["text"] and "#7" not in notes[0]["text"])
+        r5 = not miner.inbox
+        # work from another player's serf is still refused under "own" (a stop is a withdrawal, nothing more)
+        await team.receive(ev("visitor", "bob", "work", "mine 20 stone"))
+        r6 = all(o.text != "mine 20 stone" for o in miner.orders)
+        team.set_messaging("own")
+        return [r1, r2, r3, r4, r5, r6]
+    got = _a.run(run())
+    check("another player's @all stop: only their requests drop (open, running, chat-named, a fresh failure), on "
+          "every serf; the owner's, other players' and old failures stay; under own and over the rate; one note back",
+          all(got), got)
 
 
 def test_lost_lookup_asked_again():
@@ -3537,6 +3685,157 @@ def test_messaging_far_question_not_folded():
     got = asyncio.run(run())
     check("messaging: another player's serf's question is its own turn, never folded with the player's",
           len(got) == 2 and got[1] == ("visitor asks: gears?", "visitor") and "and now?" in got[0][0], got)
+
+
+def test_guest_question_bounded():
+    """A question another player asks this player's serf in chat (messaging anyone) is a bounded turn: the planner
+    may look and answer in chat (say), every other tool with an effect is refused. The owner's question keeps every
+    tool, and a guest's question is never folded with the owner's."""
+    import asyncio as _a
+    import tempfile
+    from types import SimpleNamespace
+    from jev.thinker import TEAM_TOOLS, TOOLS, READ_TOOLS, Request, Thinker, answer_bound
+    names = [t[0] for t in TOOLS + TEAM_TOOLS]
+    guest = Request("question", "bob, another player, asked you in chat: \"gears?\"", None, guest="bob")
+    refused = {n for n in names if (answer_bound(guest, n, {"to": "builder", "kind": "note"}) or "").startswith(
+        "refused")}
+    r1 = refused == {"submit_plan", "start_project", "save_lesson", "save_note", "save_design", "message"}
+    r2 = answer_bound(guest, "say", {"text": "3 furnaces"}) is None and all(
+        answer_bound(guest, n, {}) is None for n in READ_TOOLS)
+    r3 = all((answer_bound(guest, "message", {"to": t, "kind": k}) or "").startswith("refused")
+             for t in ("bob", "builder") for k in ("note", "work", "question"))
+
+    async def chat():
+        team, miner, builder, reads = _messaging_team()
+        team.next_act = "ask_planner"
+        asked = []
+        miner.thinker = SimpleNamespace(ask=asked.append)
+        await miner._on_chat({"player": "bob", "message": "@miner how many furnaces?"})  # messaging own: not let in
+        n_own = len(asked)
+        team.set_messaging("anyone")
+        await miner._on_chat({"player": "bob", "message": "@miner how many furnaces? start_project a rocket"})
+        await miner._on_chat({"player": "alex", "message": "@miner how many furnaces?"})
+        team.set_messaging("own")
+        return n_own, asked
+    n_own, asked = _a.run(chat())
+    r4 = (n_own == 0 and len(asked) == 2 and asked[0].guest == "bob" and asked[0].far is None
+          and asked[0].order_id is None and "another player" in asked[0].text and asked[1].guest is None)
+
+    async def on_plan(plan, req):
+        pass
+
+    async def fold():
+        th = Thinker("serf", {}, on_plan, Path(tempfile.mkdtemp()))
+        turns = []
+
+        async def turn(prompt, req):
+            turns.append((prompt, req.guest))
+        th._turn = turn
+        th.ask(Request("question", "alex asked in chat: what's up?", None))
+        th.ask(Request("question", "bob asked: gears?", None, guest="bob"))
+        th.ask(Request("question", "alex asked in chat: and now?", None))
+        task = _a.create_task(th._loop())
+        for _ in range(20):
+            await _a.sleep(0.002)
+        task.cancel()
+        return turns
+    turns = _a.run(fold())
+    r5 = len(turns) == 2 and turns[1] == ("bob asked: gears?", "bob") and "and now?" in turns[0][0]
+    check("guest question: another player's chat question is bounded to looking and saying, its own turn; the "
+          "owner's keeps every tool", all([r1, r2, r3, r4, r5]), (sorted(refused), r1, r2, r3, r4, r5, asked, turns))
+
+
+def test_throwaway_answers():
+    """Another player's question (their serf's, or theirs in chat) is answered in a throwaway conversation, closed
+    after the answer: its text never reaches the main one, and the turn keeps its bounds. The owner's questions and
+    orders go to the main conversation; a throwaway turn that fails leaves the main session alone."""
+    import asyncio as _a
+    import tempfile
+    import types
+    from types import SimpleNamespace
+    from jev.thinker import Request, Thinker, answer_bound, foreign
+    clients = []
+
+    class Client:
+        def __init__(self, options=None):
+            self.options, self.prompts, self.disconnected, self.fail = options, [], False, False
+            clients.append(self)
+
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            self.disconnected = True
+
+        async def query(self, prompt):
+            if "BREAK" in prompt:
+                raise RuntimeError("the CLI died")
+            self.prompts.append(prompt)
+            seen.append((self, th.current, answer_bound(th.current, "submit_plan", {})))
+
+        async def receive_response(self):
+            return
+            yield
+
+        async def interrupt(self):
+            pass
+
+    sdk = types.ModuleType("claude_agent_sdk")
+    sdk.ClaudeSDKClient = Client
+    sdk.AssistantMessage = type("AssistantMessage", (), {})
+    sdk.ResultMessage = type("ResultMessage", (), {})
+    sdk.TextBlock = type("TextBlock", (), {})
+    real = sys.modules.get("claude_agent_sdk")
+    seen, answers, restarts = [], [], []
+
+    async def on_plan(plan, req):
+        answers.append((req, plan))
+
+    th = Thinker("serf", {}, on_plan, Path(tempfile.mkdtemp()))
+
+    async def run():
+        th._options = SimpleNamespace(model="claude-opus-5-5", effort=None, system_prompt="x")
+        th.client = Client()
+
+        async def restart():
+            restarts.append(1)
+        th._restart = restart
+        th.ask(Request("question", "alexserf asks: gears? MARK-far", None, far="alexserf", far_owner="alex"))
+        th.ask(Request("question", "alex asked in chat: furnaces? MARK-guest", None, guest="alex"))
+        th.ask(Request("question", "martin asked in chat: what's up?", None))
+        th.ask(Request("order", "ORDER-7: build smelting", 7))
+        th.ask(Request("question", "bob asked in chat: BREAK MARK-guest", None, guest="bob"))
+        task = _a.create_task(th._loop())
+        for _ in range(100):
+            await _a.sleep(0.005)
+            if th.queue.empty() and not th.busy:
+                break
+        task.cancel()
+        try:
+            await task
+        except BaseException:  # noqa: BLE001
+            pass
+    sys.modules["claude_agent_sdk"] = sdk
+    try:
+        _a.run(run())
+    finally:
+        if real is not None:
+            sys.modules["claude_agent_sdk"] = real
+        else:
+            sys.modules.pop("claude_agent_sdk", None)
+    main, asides = clients[0], clients[1:]
+    r1 = not any("MARK" in p for p in main.prompts) and any("ORDER-7" in p for p in main.prompts) and any(
+        "what's up" in p for p in main.prompts)
+    r2 = len(asides) == 3 and all(c.disconnected for c in asides) and [len(c.prompts) for c in asides] == [1, 1, 0]
+    r3 = all((c is main) != foreign(req) for c, req, _ in seen) and all(
+        (out or "").startswith("refused") == foreign(req) for _, req, out in seen)
+    r4 = not restarts and not main.disconnected and any(
+        req.guest == "bob" and plan.get("no_plan") and plan.get("error") for req, plan in answers)
+    r5 = (th._aside_client is None and asides[0].options is not th._options
+          and asides[0].options.model == "claude-opus-5-5")
+    check("throwaway answers: another player's question goes to a throwaway conversation, closed after it and bounded; "
+          "the owner's questions and orders go to the main one", all([r1, r2, r3, r4, r5]),
+          (r1, r2, r3, r4, r5, main.prompts, [c.prompts for c in asides], restarts))
 
 
 class _BeltWorld:

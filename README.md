@@ -124,7 +124,8 @@ from taking over each other, and the server can cap how many each player has (mo
 
 **Several serfs:** each `/serf add` brings in another, up to the server's cap (2 unless the host changes it), and one
 `serf` app runs them all. Name them as you add them (`/serf add miner`). `@miner ...` talks to that one, `@serf ...`
-to the one you're talking with (a new order goes to a free one if that one is busy), and `@all ...` to all of them.
+to the one you're talking with (a new order goes to a free one if that one is busy), and `@mine ...` or `@team ...` to
+all of your own. `@all ...` reaches every player's serfs: all of yours, plus other players' when messaging allows it.
 `/serf remove miner` sends one away.
 
 **Serfs talk to each other:** your serfs see each other (each one's profile, what it's doing and its queue) and can
@@ -144,6 +145,9 @@ Who can message your serfs is up to you, and it's kept for every world:
   player. A question goes to the asked serf's planner, quoted and marked as the other player's serf's, and the answer
   goes back to the asker as a note. That part needs serf mod 0.4.2 or later in the game, for everyone in it; on an
   older mod, other players still can.
+  Your `@all ...` also goes to one serf of each other player in the game, as a job that runs after their player's
+  own orders, and `@all stop` tells each of them to drop what you asked for. Their player's own messaging setting
+  decides whether their serf takes it. Settings, profile and help lines stay with your own serfs.
 - `@serf messaging off`: no messages between serfs.
 
 For your serfs and another player's to message each other, both of you need `@serf messaging anyone`, and the other

@@ -5,7 +5,8 @@ serf the app behaves as it always did.
 
 Who acts on a chat line (`route`):
 - the owner names serfs (`@miner`, or `miner ...` as the first word): those serfs;
-- `@all`: every serf;
+- `@all`, `@mine`, `@team` (whole words): every serf (another player's line never reaches them this way). With
+  messaging "anyone", the owner's `@all` also goes on to one serf of each other player (`Team.forward_all`);
 - a settings line (`@serf use sonnet`, `@serf set effort low`): every serf;
 - a map ping: the serf that just asked for one, else as below;
 - anything else from the owner (`@serf ...`, a follow-up, a stop): the serf they're talking with, the one they named
@@ -32,6 +33,15 @@ planner's turn for it is bounded in code (jev/thinker.py answer_bound): it may l
 every other tool is refused. In that turn a note to the asker always goes to the asking serf through the mod, even
 when one of this player's serfs has the same name or profile.
 
+The owner's `@all` line, with messaging "anyone", is also forwarded (`forwarded`, `Team.forward_all`): the order goes as
+work to ONE serf of each other player in the game (one planner run per line on each receiving app), and `@all stop`
+goes as a note starting with ALL_STOP, which tells that serf's app to drop this player's requests. Settings, profile,
+help, `cancel #3` and `!` lines stay the owner's own and are never forwarded. The receiving app applies its own setting
+and limits, as for any message from another player's serf; another player's `@all` chat line is never an order here,
+so nothing arrives twice. On the receiving side forwarded work is a request like any other (after the player's own
+orders, with the sending player as `asked_owner`), and a stop note drops only the requests that player sent, on every
+serf here (`Team.far_stop`); being a withdrawal, it counts under any setting and limit.
+
 Limits keep it from eating tokens: a request can't send work or questions on, a serf sends at most RATE messages in a
 window, requests open at once are capped per pair of serfs and per serf, and other players' serfs get FAR_RATE
 messages per player and FAR_OPEN open requests per player. The planner's serfs tool shows every serf of the player:
@@ -48,7 +58,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import profiles
-from .actor import MODELS, PING, Actor, names_serf, parse_settings, short_text
+from .actor import CREW, HELP_LINE, MODELS, PING, Actor, names_serf, parse_settings, short_text
 from .thinker import Request
 from .game import Game, Hub, serf_name
 from .rcon import GameError
@@ -61,6 +71,9 @@ OPEN_PER_PAIR, OPEN_TO_ONE = 2, 3  # fellow serfs' requests open at once: from o
 FAR_RATE, FAR_ALL = 4, 12  # messages taken from other players' serfs per RATE window: from one player's, from all
 FAR_OPEN = 2  # their requests open at once, per player behind them
 MODES = ("off", "own", "anyone")
+ALL = re.compile(r"@all\b", re.I)  # every player's serfs (@mine and @team: only the speaker's own)
+ALL_STOP = "@all stop"  # how a forwarded stop note starts: the receiving app drops the sending player's requests
+STOP_WORD = re.compile(r"(?:stop|cancel|halt|wait)\b", re.I)  # (the actor's plain rule for a stop)
 OPEN = ("new", "working", "thinking")
 
 
@@ -144,7 +157,7 @@ def route(speaker: str, msg: str, owner: str | None, seats: list[Seat], now: flo
     named = {s.name for s in seats if s.name.lower() != "serf" and names_serf(msg, s.name)}
     if named:
         return named, "named"
-    if re.search(r"@all\b", msg, re.I):
+    if CREW.search(msg):
         return set(names), "all"
     if parse_settings(msg) and re.search(r"@serf\b", msg, re.I):
         return set(names), "settings"
@@ -155,6 +168,27 @@ def route(speaker: str, msg: str, owner: str | None, seats: list[Seat], now: flo
             return {max(asking, key=lambda s: s.asked_ping).name}, "ping asked for"
     focus = max(here, key=lambda s: s.touched)  # max keeps the first of equals: the earliest serf
     return {focus.name}, "focus"
+
+
+def forwarded(msg: str, you: str | None) -> tuple[str, str] | None:
+    """What the owner's `@all` line sends to other players' serfs: ("work", the order without its @words) or ("note",
+    a stop note), or None when nothing goes (no @all, or a line that stays the owner's own: settings, profiles, help,
+    messaging, "cancel #3", a "!" flag, a map ping, just "@all")."""
+    s = msg.strip()
+    if not ALL.search(s) or s.startswith("!") or PING.fullmatch(s) or HELP_LINE.fullmatch(s):
+        return None
+    if parse_settings(s) or profiles.parse_command(s):
+        return None
+    text = re.sub(r"^\s*(?:@\S+[\s,:]*)*", "", s)  # the leading @words ("@all", "@all @serf")
+    text = " ".join(ALL.sub(" ", text).split())
+    if not text or re.fullmatch(r"\W*", text):
+        return None
+    if re.fullmatch(r"(?:messaging(?:\s+\w+)?|(?:cancel|drop)\s+#?\d+)\W*", text, re.I):
+        return None
+    if STOP_WORD.match(text):
+        who = you or "my player"
+        return "note", f"{ALL_STOP}: {who} stopped every serf; drop the requests {who} sent you"[:300]
+    return "work", text[:300]
 
 
 def busy(a: Actor) -> bool:
@@ -180,6 +214,9 @@ class Team:
         self._far_in: dict[str, list[float]] = {}  # when other players' serfs messaged, by the player behind them
         self._refused: dict[str, float] = {}  # when a player's serfs were last told no (once an hour each)
         self._told_refused: dict[str, float] = {}  # when this player last heard their serfs turned someone's away
+        self._forward_to: dict[str, str] = {}  # other player -> their serf this player's @all last went to
+        self._forwarding: set[asyncio.Task] = set()
+        self._forward_lock = asyncio.Lock()  # (lines go out in the order they were typed)
         hub.route = self._route
 
     # ------------------------------------------------------------------ chat
@@ -190,6 +227,17 @@ class Team:
     def _route(self, c: dict) -> tuple[set[str], str]:
         speaker, msg = str(c.get("player") or "?"), str(c.get("message") or "")
         acting, why = route(speaker, msg, self.hub.you, self.seats(), time.time())
+        you = getattr(self.hub, "you", None)
+        if self.messaging == "anyone" and you and speaker == you and self.actors:
+            fw = forwarded(msg, you)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:  # (routed outside the app's loop, as some tests do: nothing to send with)
+                loop = None
+            if fw and loop:  # (the line typed now, at the setting it was typed under)
+                t = loop.create_task(self.forward_all(*fw))
+                self._forwarding.add(t)
+                t.add_done_callback(self._forwarding.discard)
         if why in ("named", "focus", "ping asked for"):
             now = time.time()
             for n in acting:
@@ -533,6 +581,71 @@ class Team:
                    "; its answer comes back as a note, read at your next planner turn (nothing wakes you for it)."
                    if kind == "question" else "."))
 
+    async def forward_all(self, kind: str, text: str) -> None:
+        """The owner's `@all` line, to ONE serf of each other player in the game (`forwarded` made kind and text): work
+        within the sending serf's RATE, a stop note always (a stop costs the other side no planner run). The mod says
+        each line in chat; the player hears here only when a player's serfs couldn't be reached."""
+        async with self._forward_lock:
+            if self.messaging != "anyone":
+                return
+            here = [a for a in self.actors.values() if not a.g.away]
+            senders = [a for a in here if "message" in getattr(a, "mod_features", ())]
+            if not senders:
+                if here:
+                    await self._tell("[serf] @all reached only your serfs: this game's serf mod can't carry messages "
+                                     "to other players' serfs (that needs serf mod 0.4.2)")
+                return
+            try:
+                agents = (await self.hub.call("list")).get("agents") or []
+            except Exception:  # noqa: BLE001
+                log.exception("listing serfs for @all failed")
+                return
+            you = getattr(self.hub, "you", None)
+            theirs: dict[str, list[dict]] = {}
+            for x in agents:
+                if not isinstance(x, dict):
+                    continue
+                n, o = str(x.get("name") or ""), str(x.get("owner") or "")
+                if n and o and o != you and n not in self.actors and n not in self.away:
+                    theirs.setdefault(o, []).append(x)
+            missed = []
+            for owner, serfs in theirs.items():
+                names = [str(x["name"]) for x in serfs]
+                to = self._forward_to.get(owner)
+                if to not in names:  # one serf per player: the one @all went to before, else a free one, else the first
+                    to = next((str(x["name"]) for x in serfs if not x.get("job")), names[0])
+                now = time.time()
+                for a in senders:
+                    self._sent[a.name] = [t for t in self._sent.get(a.name, []) if now - t < RATE[1]]
+                # the first serf with room under RATE sends (a stop goes regardless)
+                sender = next((a for a in senders if len(self._sent[a.name]) < RATE[0]), None)
+                if kind == "work":
+                    if not sender:
+                        missed.append(f"{owner} (your serfs sent {RATE[0]} messages each in {RATE[1] // 60} minutes)")
+                        continue
+                    if any(x == text for k, ts in self._far_sent.items() if k[1] == to for t, x in ts
+                           if now - t < RATE[1]):
+                        continue  # (already asked that serf, from any of these serfs; the mod showed it then)
+                    recent = [(t, x) for t, x in self._far_sent.get((sender.name, to), []) if now - t < RATE[1]]
+                sender = sender or senders[0]
+                try:
+                    await sender.g.call("message", agent=sender.name, to=to, kind=kind, text=text)
+                except Exception as e:  # noqa: BLE001
+                    missed.append(f"{owner} ({e})")
+                    continue
+                self._sent[sender.name].append(now)
+                self._forward_to[owner] = to
+                if kind == "work":
+                    self._far_sent[(sender.name, to)] = recent + [(now, text)]
+                else:  # after a stop the same order may be asked again
+                    for k in [k for k in self._far_sent if k[1] == to]:
+                        del self._far_sent[k]
+                sender._heard(sender.name, f"→ {to} ({kind}): {text}")
+                sender.log({"kind": "message_out", "to": to, "owner": owner, "what": kind, "text": text,
+                            "forwarded": "@all"})
+            if missed:
+                await self._tell("[serf] @all didn't reach " + "; ".join(missed)[:240])
+
     async def _note(self, r: Actor, to: str | None, text: str) -> None:
         """A note from one of these serfs to another player's serf (a reply), through the mod."""
         if not to:
@@ -585,6 +698,11 @@ class Team:
         r.log({"kind": "message_in", "from": frm, "owner": owner, "what": kind, "text": text, "far": True})
         r._heard(frm, f"→ {r.name} ({kind}): {text}")
         you = getattr(self.hub, "you", None) or "my player"
+        if kind == "note" and text.lower().startswith(ALL_STOP):
+            # That player's `@all stop` (their app forwards it): it only withdraws what they asked for, so it counts
+            # under any setting and limit here, and nothing else on these serfs stops.
+            await self.far_stop(r, frm, owner)
+            return
         if self.messaging != "anyone":
             await self._refuse(r, frm, owner, f"{you} lets their serfs take messages only from each other")
             await self._tell_refused(r, frm, owner, kind, text)
@@ -635,6 +753,40 @@ class Team:
         o.acked = "queued" if ahead else "now"
         await self._note(r, frm, f"queued as #{o.id}, {ahead} ahead of it" if ahead else f"on it (#{o.id})")
 
+    async def far_stop(self, r: Actor, frm: str, owner: str) -> list:
+        """Another player's `@all stop`, forwarded by their app (the mod vouches for `owner`): on every serf here, drop
+        only the requests that player sent, through their serfs (`remote`) or by naming a serf in chat (`player`).
+        Open ones are cancelled (a running one is stopped); a failed one still waiting on "keep at it, or leave it?"
+        (ended within RATE's window) is left. The player's own orders and other players' requests carry on. One note
+        back to the serf that brought the stop says what was dropped. Returns the dropped orders."""
+        now = time.time()
+
+        def theirs(o) -> bool:
+            return (o.via == "remote" and o.asked_owner == owner) or (o.via == "player" and o.asked_by == owner)
+        dropped = []
+        for a in self.actors.values():
+            doing = a.current if a.current and a.current.status in ("working", "thinking") else None
+            mine = [o for o in a.orders if theirs(o) and (
+                o.status in OPEN or (o.status == "failed" and now - (o.ended_t or o.t) < RATE[1]))]
+            if not mine:
+                continue
+            for o in mine:
+                if o.status in OPEN:
+                    o.ended_t = now
+                o.status, o.fail_reason = "cancelled", f"{owner} said @all stop"
+            a.log({"kind": "dropped", "orders": [o.id for o in mine], "why": f"{owner} said @all stop", "far": True})
+            if doing in mine:
+                try:
+                    await a.g.cancel(f"{owner} stopped their request")
+                except Exception as e:  # noqa: BLE001
+                    a.log({"kind": "error", "where": "far_stop_cancel", "error": repr(e)})
+            dropped += [(a, o) for o in mine]
+        if dropped:
+            await self._note(r, frm, "dropped " + ", ".join(
+                f"#{o.id}" + (f" on {a.name}" if a is not r else "") for a, o in dropped)
+                + f" ({owner}'s requests); the rest carries on")
+        return [o for _, o in dropped]
+
     async def registry(self, viewer: Actor) -> dict:
         """Every serf of this player (the serfs tool): profile, what it's doing, its queue; and other players' serfs
         as the mod gives them (where, what job)."""
@@ -671,7 +823,7 @@ class Team:
                 "other_players_serfs_messages": far}
 
     async def stop(self) -> None:
-        self._tasks += [t for _, t in self.away.values()]
+        self._tasks += [t for _, t in self.away.values()] + list(self._forwarding)
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:
