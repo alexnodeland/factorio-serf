@@ -235,6 +235,65 @@ WORKERS = {"assembling-machine", "furnace", "mining-drill", "lab", "boiler", "ge
            "rocket-silo", "reactor"}
 FLUID_MACHINES = {"oil-refinery", "chemical-plant", "boiler", "steam-engine", "pumpjack", "offshore-pump", "pump"}
 
+POCKET_FAR = 100     # a mall farther than this: hand-craft from the pockets first when they cover POCKET_SHARE
+POCKET_SHARE = 0.4   # (Martin: "if the plates on the character won't cover 40% then just go to the mall")
+MALL_WAIT = 180      # seconds the serf waits at a mall that makes an item before it mines for it (Martin: "they
+#                      should prefer waiting at the mall than mining"; "not a hard, absolute rule")
+MALL_POLL = 10       # seconds between looks at the mall's output while waiting
+MALL_GAVE_UP = 300   # after a wait that ran out, the same item gets no new wait for this long (a stopped mall)
+
+
+def _hand(recipes: dict, item: str) -> dict | None:
+    from .craft import HAND
+    r = (recipes or {}).get(item)
+    return r if r and (r.get("category") or "crafting") in HAND else None
+
+
+def mall_craft_plan(item: str, n: int, pocket: dict, mall: dict, recipes: dict) -> tuple[int, dict, list]:
+    """Hand-crafting up to n of item from what the pockets carry plus what the malls hold (`mall`: {item: count}),
+    pockets first. Returns (how many, {ingredient: count to take from the malls}, [(item, count) to craft, lowest
+    level first]). The item itself is never taken ready-made here: that was tried first."""
+    def use(it, k, pk, ml, takes, crafts, depth):
+        if depth:
+            u = min(pk.get(it, 0), k)
+            pk[it] = pk.get(it, 0) - u
+            k -= u
+            u = min(ml.get(it, 0), k)
+            ml[it] = ml.get(it, 0) - u
+            if u:
+                takes[it] = takes.get(it, 0) + u
+            k -= u
+        if k <= 0:
+            return True
+        r = _hand(recipes, it)
+        if not r or depth > 4:
+            return False
+        per = int(r.get("makes") or 1)
+        runs = -(-k // per)
+        for ing, amt in (r.get("ingredients") or {}).items():
+            if not use(ing, int(amt) * runs, pk, ml, takes, crafts, depth + 1):
+                return False
+        crafts.append((it, runs * per))
+        pk[it] = pk.get(it, 0) + runs * per - k
+        return True
+
+    def attempt(k):
+        takes, crafts = {}, []
+        ok = use(item, k, dict(pocket), dict(mall), takes, crafts, 0)
+        return ok, takes, crafts
+
+    lo, hi = 0, max(0, int(n))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if attempt(mid)[0]:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo <= 0:
+        return 0, {}, []
+    _, takes, crafts = attempt(lo)
+    return lo, takes, crafts
+
 
 class Runner:
     def __init__(self, game: Game, log_fn=None):
@@ -251,6 +310,10 @@ class Runner:
         self.routed: list[dict] = []  # what each route step laid: {"ends": endpoint tiles, "tiles": belt tiles}
         self._minable: dict = {}  # (surface, item) -> (time, can it be mined near the serf)
         self.boxed_in = ""  # set when the character is shut in and couldn't get out: added to no-path failures
+        from .roletags import RoleTags
+        self.roletags = RoleTags()  # serf:mall tags (read at most once a minute): where getting items looks first
+        self._mall_trip = None  # (where it was, the malls) after a mall trip that left items short
+        self._mall_gave_up: dict = {}  # item -> when a wait at a mall for it ran out (time.monotonic)
 
     async def can_mine(self, item: str) -> bool:
         """Whether a raw item can be mined near the serf. Wood needs trees that drop it: on Vulcanus the only trees
@@ -516,6 +579,296 @@ class Runner:
         finally:
             self._escaping = False
 
+    # ------------------------------------------------------------------ malls (serf:mall map tags)
+    async def _mall_holders(self, mall: dict, items) -> dict:
+        """What a mall's containers and machine outputs (within MALL_RADIUS of its tag) hold of `items`:
+        {item: [(x, y, n), ...]} nearest the tag first. A lookup only: no walking."""
+        from .roletags import MALL_RADIUS
+        try:
+            r = await self.g.call("sources", x=float(mall["x"]), y=float(mall["y"]), radius=MALL_RADIUS,
+                                  items=sorted(items), limit=20)
+        except Exception as e:  # noqa: BLE001
+            log.info("mall sources lookup failed: %r", e)
+            return {}
+        out = {}
+        for item, lst in ((r.get("sources") if isinstance(r, dict) else None) or {}).items():
+            got = []
+            for s in lst if isinstance(lst, list) else []:
+                try:
+                    x, y, n = float(s["p"][0]), float(s["p"][1]), int(s.get("n") or 0)
+                except (KeyError, TypeError, ValueError, IndexError):
+                    continue
+                if n > 0 and math.hypot(x - float(mall["x"]), y - float(mall["y"])) <= MALL_RADIUS + 1:
+                    got.append((x, y, n))
+            if got:
+                out[item] = got
+        return out
+
+    async def _take_from(self, holders: list, item: str, want: int, timeout: float) -> int:
+        """Take up to `want` of item from these holders in turn; how many it got."""
+        got = 0
+        for x, y, n in holders:
+            if got >= want:
+                break
+            before = self.inventory.get(item, 0)
+            r = await self._act({"op": "take", "x": x, "y": y, "item": item, "count": min(n, want - got)},
+                                timeout=timeout)
+            got += max(0, (await self.refresh_inventory()).get(item, 0) - before)
+            if r.get("cancelled"):
+                break
+        return got
+
+    def _ingredient_tree(self, item: str, depth: int = 0, seen: set | None = None) -> set:
+        seen = set() if seen is None else seen
+        r = _hand(self.recipes, item)
+        if not r or depth > 4:
+            return seen
+        for ing in r.get("ingredients") or {}:
+            if ing not in seen:
+                seen.add(ing)
+                self._ingredient_tree(ing, depth + 1, seen)
+        return seen
+
+    async def from_malls(self, need: dict) -> dict:
+        """Get items from the malls (serf:mall map tags), before any other source. `need` is {item: total wanted in
+        the pockets}. For each item still short:
+          1. pockets: when the nearest mall is over POCKET_FAR tiles away and what's carried could hand-craft at
+             least POCKET_SHARE of what's short, hand-craft that much;
+          2. every mall, nearest first, at any distance on this planet: take what it holds;
+          3. hand-craft the rest from ingredients taken from the malls.
+        A mall that holds none of what's needed costs no trip (it's looked up first). With no mall, nothing happens.
+        The caller then goes on the usual way (robots, other chests, hand-crafting). Returns {item: how many more of
+        it the pockets now hold} ({} when the malls gave nothing)."""
+        try:
+            need = {str(i): int(n) for i, n in (need or {}).items() if int(n) > 0}
+        except (TypeError, ValueError):
+            return {}
+        self._mall_trip = None
+        if not need:
+            return {}
+        try:
+            me = await self.g.me()
+            pos = [float(v) for v in (me.get("position") or (0, 0))[:2]]
+        except Exception as e:  # noqa: BLE001
+            log.info("mall check skipped: %r", e)
+            return {}
+        malls = await self.roletags.malls(self.g, pos, getattr(self.g, "surface", None) or me.get("surface"))
+        if not malls:
+            return {}
+        inv = self.inventory = dict(me.get("inventory") or {})
+        start = dict(inv)
+        short = {i: n for i, n in need.items() if inv.get(i, 0) < n}
+        if not short:
+            return {}
+        t0 = time.time()
+        walk = 240 + malls[-1]["d"] / 4  # a take walks there first
+
+        def kept(item):  # what the pockets can spare for crafting `item`: not what the request itself wants
+            return {k: max(0, v - (need.get(k, 0) if k != item else v)) for k, v in inv.items()}
+
+        # 1. pockets, when the mall is far
+        if malls[0]["d"] > POCKET_FAR and self.recipes:
+            from . import craft
+            for item, n in list(short.items()):
+                want = n - inv.get(item, 0)
+                if want <= 0 or not _hand(self.recipes, item):
+                    continue
+                cover = craft.most(item, kept(item), self.recipes, cap=want)
+                if cover > 0 and cover >= POCKET_SHARE * want:
+                    await self._act({"op": "craft", "recipe": item, "count": cover}, timeout=300)
+                    inv = await self.refresh_inventory()
+            short = {i: n for i, n in need.items() if inv.get(i, 0) < n}
+        # 2. every mall, nearest first: what it holds ready-made
+        for m in malls:
+            if not short:
+                break
+            held = await self._mall_holders(m, short)
+            for item in list(short):
+                if held.get(item):
+                    await self._take_from(held[item], item, short[item] - inv.get(item, 0), walk)
+                    inv = self.inventory
+            short = {i: n for i, n in need.items() if inv.get(i, 0) < n}
+        # 3. hand-craft the rest from ingredients taken from the malls
+        for item in list(short) if self.recipes else []:
+            want = need[item] - inv.get(item, 0)
+            tree = self._ingredient_tree(item) - {item}
+            if want <= 0 or not tree:
+                continue
+            held = [(m, await self._mall_holders(m, tree)) for m in malls]
+            totals: dict = {}
+            for _, h in held:
+                for ing, lst in h.items():
+                    totals[ing] = totals.get(ing, 0) + sum(n for _, _, n in lst)
+            if not totals:
+                continue
+            can, takes, crafts = mall_craft_plan(item, want, kept(item), totals, self.recipes)
+            if not can or not takes:
+                continue
+            for ing, k in takes.items():
+                for _, h in held:
+                    if k <= 0:
+                        break
+                    if h.get(ing):
+                        k -= await self._take_from(h[ing], ing, k, walk)
+            for it, k in crafts:
+                r = await self._act({"op": "craft", "recipe": it, "count": k}, timeout=300)
+                if r.get("cancelled"):
+                    break
+            inv = await self.refresh_inventory()
+        got = {i: inv.get(i, 0) - start.get(i, 0) for i in need if inv.get(i, 0) > start.get(i, 0)}
+        self.log_fn({"t": t0, "kind": "malls", "need": need, "got": got, "malls": len(malls),
+                     "secs": round(time.time() - t0, 1)})
+        if got and any(inv.get(i, 0) < n for i, n in need.items()):
+            self._mall_trip = (pos, malls)  # the rest comes from chests near where it was, not near the mall
+        return got
+
+    async def after_mall(self, need: dict) -> None:
+        """After a mall trip that left items short: take the rest from the chests nearest where the serf was before
+        it went (within the mod's own 400 tiles), as the mod's fetch would have from there. Without this the mod's
+        fetch, which looks around the character, emptied the chests next to the mall instead of the ones by the
+        work. Chests inside a mall are left alone (they were just looked at)."""
+        trip, self._mall_trip = getattr(self, "_mall_trip", None), None
+        if not trip:
+            return
+        from .roletags import MALL_RADIUS
+        (sx, sy), malls = trip
+        inv = await self.refresh_inventory()
+        short = {str(i): int(n) for i, n in (need or {}).items() if inv.get(i, 0) < int(n)}
+        if not short:
+            return
+        try:
+            me = await self.g.me()
+            x, y = (float(v) for v in me["position"][:2])
+            if math.hypot(x - sx, y - sy) < 30:
+                return  # it's still by the work: the mod's fetch looks from here anyway
+            r = await self.g.call("sources", x=sx, y=sy, radius=400, items=sorted(short), limit=8)
+        except Exception as e:  # noqa: BLE001
+            log.info("after-mall lookup failed: %r", e)
+            return
+        for item, lst in ((r.get("sources") if isinstance(r, dict) else None) or {}).items():
+            if item not in short:
+                continue
+            holders = []
+            for s in lst if isinstance(lst, list) else []:
+                try:
+                    hx, hy, n = float(s["p"][0]), float(s["p"][1]), int(s.get("n") or 0)
+                except (KeyError, TypeError, ValueError, IndexError):
+                    continue
+                if n > 0 and not any(math.hypot(hx - m["x"], hy - m["y"]) <= MALL_RADIUS for m in malls):
+                    holders.append((hx, hy, n))
+            if holders:
+                await self._take_from(holders, item, short[item] - self.inventory.get(item, 0), 400)
+
+    async def wait_at_mall(self, chain, mines: bool = True) -> tuple[str, int] | None:
+        """Steps 5 and 6 of getting items: called just before the app mines anything, and before any way of getting
+        items gives up (a fetch or craft step, ensure, stock: `mines` False, as no mining follows then). `chain` is
+        [(item, count)] from what was asked for down to what the mining is for (a boiler, then the stone furnace it
+        needs). For the first of them that a mall makes (a machine inside it has that recipe set), the serf goes to
+        that mall and waits there up to MALL_WAIT seconds, taking the output as it comes, and says once in chat what
+        it's waiting for. Robots are asked first (chests and crafting were tried by the caller). Returns (item, count)
+        when the pockets now hold that many, else None: go on (and mine, when `mines`). When a wait runs out it says
+        so (and that it's mining, when `mines`).
+        No mall, or no mall that makes any of them: no wait, no words (today's behaviour)."""
+        chain = [(str(i), int(n)) for i, n in chain or [] if int(n) > 0]
+        if not chain:
+            return None
+        try:
+            me = await self.g.me()
+            pos = [float(v) for v in (me.get("position") or (0, 0))[:2]]
+            surface = getattr(self.g, "surface", None) or me.get("surface")
+            inv = self.inventory = dict(me.get("inventory") or {})
+        except Exception as e:  # noqa: BLE001
+            log.info("mall wait skipped: %r", e)
+            return None
+        malls = await self.roletags.malls(self.g, pos, surface)
+        if not malls:
+            return None
+        now = time.monotonic()
+        pick = None
+        for item, count in chain:
+            if inv.get(item, 0) >= count:
+                return item, count
+            if now - self._mall_gave_up.get(item, -1e18) < MALL_GAVE_UP:
+                continue  # it waited for this a few minutes ago and nothing came: the mall has stopped
+            for m in malls:
+                at = await self.roletags.makers(self.g, m, item, surface)
+                if at:
+                    pick = (item, count, m, at)
+                    break
+            if pick:
+                break
+        if not pick:
+            return None
+        item, count, mall, at = pick
+        # robots and other chests come before any wait (Martin ruled out mining, not them)
+        if await self.robots_bring({item: count}):
+            if (await self.refresh_inventory()).get(item, 0) >= count:
+                return item, count
+        have = had = self.inventory.get(item, 0)
+        gps = f"[gps={mall['x']:g},{mall['y']:g}]"
+        await self.g.say(f"Waiting at the mall {gps} for {count - have} {item}: it makes them. Up to "
+                         f"{MALL_WAIT // 60} min" + (", then I'll mine for it." if mines else "."))
+        t0, walk = time.time(), 240 + mall.get("d", 0) / 4
+        mx, my = at[0]
+        await self._act({"op": "move", "x": mx, "y": my, "radius": 4}, timeout=walk)
+        end = time.monotonic() + MALL_WAIT
+        while True:
+            if self.abort and self.abort():
+                break
+            have = (await self.refresh_inventory()).get(item, 0)
+            if have >= count:
+                break
+            held = await self._mall_holders(mall, {item})
+            if held.get(item):
+                await self._take_from(held[item], item, count - have, walk)
+                have = self.inventory.get(item, 0)
+                if have >= count:
+                    break
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            await asyncio.sleep(min(MALL_POLL, left))
+        ok = have >= count
+        self.log_fn({"t": t0, "kind": "mall_wait", "item": item, "count": count, "have": have, "ok": ok,
+                     "mall": [mall["x"], mall["y"]], "secs": round(time.time() - t0, 1)})
+        if ok:
+            self._mall_gave_up.pop(item, None)
+            return item, count
+        if not (self.abort and self.abort()):
+            self._mall_gave_up[item] = time.monotonic()
+            got = f"only {have - had} more" if have > had else "nothing"
+            if mines:
+                await self.g.say(f"Waited {MALL_WAIT // 60} min at the mall {gps} and got {got}: mining for the "
+                                 f"{count - have} {item} still short, as a last resort.")
+            else:
+                await self.g.say(f"Waited {MALL_WAIT // 60} min at the mall {gps} and got {got}: still "
+                                 f"{count - have} {item} short.")
+        return None
+
+    async def _mall_wait_done(self, chain, failed: dict) -> dict:
+        """Step 5 for a way of getting items that is about to give up (`failed`, its result): when a mall makes the
+        item (or what it's for, earlier in `chain`), wait there for it first. The success result when the pockets
+        now hold enough of the LAST item in the chain (the one this call was for), else `failed`."""
+        item, count = chain[-1]
+        if await self.wait_at_mall(chain, mines=False) is not None:
+            have = (await self.refresh_inventory()).get(item, 0)
+            if have >= count:
+                return {"ok": True, "msg": f"have {have} {item} (waited at the mall)"}
+        return failed
+
+    async def _mall_makes(self, item: str) -> bool:
+        """Whether a mall on the serf's planet makes this item (a machine inside it has the recipe set)."""
+        try:
+            me = await self.g.me()
+            pos = [float(v) for v in (me.get("position") or (0, 0))[:2]]
+            surface = getattr(self.g, "surface", None) or me.get("surface")
+            for m in await self.roletags.malls(self.g, pos, surface):
+                if await self.roletags.makers(self.g, m, item, surface):
+                    return True
+        except Exception as e:  # noqa: BLE001
+            log.info("mall makers lookup failed: %r", e)
+        return False
+
     async def stock(self, need: dict, fallback: bool = True) -> dict:
         """Get everything in `need` ({item: count}) in one trip: fetches queued back to back, so the character walks
         to storage once. Returns {item: error} for what it couldn't get."""
@@ -538,7 +891,8 @@ class Runner:
                         have[raw] = have.get(raw, 0) + 10000
                 for i, n in list(short.items()):
                     can = craft.most(i, have, self.recipes, cap=n)
-                    if can < n and i in self.recipes:
+                    if can < n and i in self.recipes and not await self._mall_makes(i):
+                        # (a mall that makes it can still give it: the wait at the mall comes before giving up)
                         known_short[i] = (f"only {can} {i} can be had (storage, machine outputs, pockets and "
                                           f"crafting; needs {n})")
                         if can > inv.get(i, 0):
@@ -550,8 +904,24 @@ class Runner:
         if not short:
             self.log_fn({"t": t0, "kind": "stock", "need": need, "fails": known_short, "secs": 0})
             return known_short
+        # the malls (serf:mall map tags) before anything else
+        if await self.from_malls(short):
+            inv = await self.refresh_inventory()
+            short = {i: n for i, n in short.items() if inv.get(i, 0) < n}
+            if not short:
+                self.log_fn({"t": t0, "kind": "stock", "need": need, "fails": known_short,
+                             "secs": round(time.time() - t0, 1)})
+                return known_short
         # robots first where the base has them, then chests, then hand-crafting
         if await self.robots_bring(short):
+            inv = await self.refresh_inventory()
+            short = {i: n for i, n in short.items() if inv.get(i, 0) < n}
+            if not short:
+                self.log_fn({"t": t0, "kind": "stock", "need": need, "fails": known_short,
+                             "secs": round(time.time() - t0, 1)})
+                return known_short
+        if self._mall_trip:  # the rest from the chests by the work, not those by the mall
+            await self.after_mall(short)
             inv = await self.refresh_inventory()
             short = {i: n for i, n in short.items() if inv.get(i, 0) < n}
             if not short:
@@ -576,26 +946,36 @@ class Runner:
                 inv = await self.refresh_inventory()
                 fails = {i: m for i, m in fails.items() if inv.get(i, 0) < short[i]}
         for i in list(fails) if fallback else []:  # storage couldn't: try belts and crafting from belt items
-            r = await self.ensure(i, short[i])
+            r = await self.ensure(i, short[i])  # (ensure waits at a mall that makes it before giving up)
             if r.get("ok"):
+                fails.pop(i)
+        for i in list(fails) if not fallback else []:  # a mall that makes it: wait there before giving up
+            if (await self._mall_wait_done(((i, short[i]),), {"ok": False})).get("ok"):
                 fails.pop(i)
         fails.update(known_short)
         self.log_fn({"t": t0, "kind": "stock", "need": short, "fails": fails, "secs": round(time.time() - t0, 1)})
         return fails
 
-    async def ensure(self, item: str, count: int, depth: int = 0, grab: bool = True) -> dict:
+    async def ensure(self, item: str, count: int, depth: int = 0, grab: bool = True, wanted: tuple = ()) -> dict:
         """Have at least count of item: storage first, then hand-crafting (the mod's fetch does both, fetching
         ingredients from storage too). If that fails: grab it, or its ingredients, off belts, then craft. An
         ingredient that can't be had is made the same way, a few levels down to mining the raw resource (a boiler
-        needs a stone furnace, which needs stone that's in no chest)."""
+        needs a stone furnace, which needs stone that's in no chest). Before it mines anything, a mall that makes
+        the item (or what it's for, `wanted`) gets a bounded wait first (wait_at_mall)."""
         inv = await self.refresh_inventory()
         if inv.get(item, 0) >= count:
             return {"ok": True, "msg": f"have {inv[item]} {item}"}
+        if await self.from_malls({item: count}):  # the malls (serf:mall map tags) first
+            inv = await self.refresh_inventory()
+            if inv.get(item, 0) >= count:
+                return {"ok": True, "msg": f"have {inv[item]} {item} (from the mall)"}
+            await self.after_mall({item: count})
         r = await self._act({"op": "fetch", "item": item, "count": count}, timeout=300)
         if r.get("ok"):
             return r
+        mine_chain = tuple(wanted) + ((item, count),)
         if not grab:
-            return r
+            return await self._mall_wait_done(mine_chain, r)
         inv = await self.refresh_inventory()
         short = count - inv.get(item, 0)
         g = await self._act({"op": "grab", "item": item, "count": short}, timeout=120)
@@ -607,25 +987,42 @@ class Runner:
             per = int(rec.get("makes") or (2 if item == "copper-cable" else 1))
             runs = -(-short // per)
             inv = await self.refresh_inventory()
+            chain = tuple(wanted) + ((item, count),)
             for ing, n in (rec.get("ingredients") or {}).items():
+                if any((self.inventory or {}).get(i, 0) >= k for i, k in chain):
+                    break  # a wait at the mall brought it (or what it's for)
                 need = int(n) * runs
                 if inv.get(ing, 0) < need:
                     gi = await self._act({"op": "grab", "item": ing, "count": need - inv.get(ing, 0)}, timeout=120)
                     if not gi.get("ok"):
                         fi = await self._act({"op": "fetch", "item": ing, "count": need}, timeout=300)
                         if not fi.get("ok") and ing in MINEABLE:
-                            # raw: mine it (wood from trees that drop it: 4 per tree)
+                            # raw: mine it (wood from trees that drop it: 4 per tree), but a mall that makes what
+                            # it's for gets a wait first (Martin: "they should prefer waiting at the mall than mining")
                             short_ing = need - (await self.refresh_inventory()).get(ing, 0)
                             if short_ing <= 300 and await self.can_mine(ing):
+                                if await self.wait_at_mall(chain):
+                                    break
+                                # what the mall gave while it waited needs no mining
+                                inv = await self.refresh_inventory()
+                                need = int(n) * -(-max(0, count - inv.get(item, 0)) // per)
+                                short_ing = need - inv.get(ing, 0)
+                                if short_ing <= 0:
+                                    continue
                                 await self._act({"op": "mine", "name": MINEABLE[ing], "item": ing,
                                                  "count": max(1, -(-short_ing // 4)) if ing == "wood" else short_ing},
                                                 timeout=600)
                         elif not fi.get("ok") and depth < 3:
-                            await self.ensure(ing, need, depth + 1)
+                            await self.ensure(ing, need, depth + 1, wanted=chain)
+            inv = await self.refresh_inventory()
+            if inv.get(item, 0) >= count:
+                return {"ok": True, "msg": f"have {inv[item]} {item}"}
             r2 = await self._act({"op": "fetch", "item": item, "count": count}, timeout=300)
             if r2.get("ok"):
                 return r2
-        return r
+        # nothing worked: a mall that makes it (or what it's for) gets a bounded wait before giving up (step 5;
+        # an earlier wait for the same item that ran out isn't repeated)
+        return await self._mall_wait_done(mine_chain, r)
 
     async def run(self, step: dict) -> dict:
         d = step.get("do")
@@ -742,15 +1139,35 @@ class Runner:
                         return [cx + dx + 0.5, cy + dy + 0.5]
         return [cx + 0.5, cy + 0.5]
 
+    async def _from_malls_done(self, item: str, total: int) -> dict | None:
+        """The malls first: a result when they covered `total` of item, else None (go on the usual way)."""
+        if await self.from_malls({item: total}):
+            have = (await self.refresh_inventory()).get(item, 0)
+            if have >= total:
+                return {"ok": True, "msg": f"have {have} {item} (from the mall)"}
+            await self.after_mall({item: total})
+        return None
+
     async def _do_fetch(self, s):
-        return await self._act({"op": "fetch", "item": s["item"], "count": int(s.get("count", 1))}, timeout=300)
+        item, n = s["item"], int(s.get("count", 1))
+        r = await self._from_malls_done(item, n)
+        r = r or await self._act({"op": "fetch", "item": item, "count": n}, timeout=300)
+        if not r.get("ok") and not r.get("cancelled"):  # a mall that makes it: wait there before giving up
+            r = await self._mall_wait_done(((item, n),), r)
+        return r
 
     async def _do_craft(self, s):
-        """Have `count` more of an item: the mod's fetch takes it from storage or hand-crafts it, fetching the
-        ingredients from storage first when they aren't carried."""
+        """Have `count` more of an item: the malls first (one that holds it ready-made gives it), then the mod's
+        fetch takes it from storage or hand-crafts it, fetching the ingredients from storage first when they aren't
+        carried."""
         inv = await self.refresh_inventory()
         item, n = s["recipe"], int(s.get("count", 1))
-        return await self._act({"op": "fetch", "item": item, "count": inv.get(item, 0) + n}, timeout=400)
+        total = inv.get(item, 0) + n
+        r = await self._from_malls_done(item, total)
+        r = r or await self._act({"op": "fetch", "item": item, "count": total}, timeout=400)
+        if not r.get("ok") and not r.get("cancelled"):  # a mall that makes it: wait there before giving up
+            r = await self._mall_wait_done(((item, total),), r)
+        return r
 
     async def _do_mine(self, s):
         # by the item it gives ("wood" is mined from trees, "raw-wood" too) or by the entity's name

@@ -73,6 +73,19 @@ network that has robots and holds the items, robots bring them. Otherwise it wal
 what isn't stored on its planet. Robots are tried again when chests can't be walked to. Personal logistics need
 logistic robotics researched.
 
+**Role tags** tell the serfs what a place is for: a map tag whose text starts with `serf:` and a role word (any
+case; words after it are notes for people, `serf:mall main mall`). `serf:mall` marks a mall: every container and
+machine output within 48 tiles of the tag. When a serf needs items it goes to the malls on its planet first, every
+one of them, nearest first, however far away they are, and hand-crafts what they don't hold from the ingredients they do. When the
+nearest mall is more than 100 tiles off and what it carries covers 40% or more of the need, it crafts that much from
+its pockets first. A mall that holds none of what's needed costs no trip. Then it gets the rest the usual way
+(robots, the chests near where it's working, hand-crafting). It would rather wait than mine: before it mines
+anything for an item a mall makes (a machine in the mall has that recipe set), and before any fetch, craft or stocking
+gives up on such an item, it goes to that mall and waits up to 3 minutes, taking the output as it comes, and says in
+chat what it's waiting for. Only then does it mine (or report the item short), and it says so. A mall that doesn't make the item is no reason to wait, and a mall that gave nothing in its 3 minutes isn't waited
+on again for that item for 5 minutes. Tags are read at most once a minute, and other `serf:` words mean nothing yet.
+With no `serf:mall` tag nothing changes. This needs no new mod.
+
 It also answers game questions from this game's own recipes and the Factorio wiki: `@serf how do I make plastic?`,
 `@serf what's on vulcanus?`. With mod 0.4.1 the answer opens in a window you can scroll and copy from (older mods: a
 few chat lines only you see). Ctrl+Shift+J shows what it's doing and what's queued.

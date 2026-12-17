@@ -3060,6 +3060,395 @@ def test_profile_planner_prompt():
           "next turn, with the new instructions", all(got), got)
 
 
+def test_mall_role_tags():
+    import asyncio as _a
+    from jev.roletags import RoleTags, places, role_of
+    from jev.steps import Runner, mall_craft_plan
+    check("role tags: the word after serf: in any case, free text after it; serf:mallard and junk are not malls",
+          [role_of(t) for t in ("serf:mall", "SERF:MALL big one", "Serf:Mall\nnote", "serf:mallard", "mall",
+                                "serf: mall", "serf:", "", None, 12, "serf:" + "x" * 5000)]
+          == ["mall", "mall", "mall", "mallard", None, None, None, None, None, None, "x" * 59])
+    tags = [{"text": "serf:mall", "x": 1, "y": 2}, {"text": "serf:mall", "x": float("inf"), "y": 0},
+            {"text": "serf:mall", "x": "?", "y": 0}, "junk", {"text": "serf:mall", "x": 5, "y": 5, "surface": "gleba"},
+            {"icon": "iron-chest", "x": 0, "y": 0}]
+    check("role tags: odd positions, non-dict tags and another planet's tags are skipped",
+          places(tags, "mall", "nauvis") == [{"x": 1.0, "y": 2.0, "text": "serf:mall"}], places(tags, "mall", "nauvis"))
+
+    class G:
+        surface = "nauvis"
+        name = "serf"
+
+        def __init__(self, reply):
+            self.reply, self.calls = reply, []
+
+        async def call(self, op, **kw):
+            self.calls.append(op)
+            if isinstance(self.reply, Exception):
+                raise self.reply
+            return self.reply
+
+        async def me(self):
+            return {"position": [0, 0], "inventory": {"iron-plate": 10}}
+
+    async def run():
+        rt = RoleTags()
+        g = G({"tags": [{"text": "serf:mall far", "x": 300, "y": 0}, {"text": "serf:mall near", "x": 0, "y": 50}]})
+        a = await rt.malls(g, (0, 0), "nauvis")
+        b = await rt.malls(g, (0, 100), "nauvis")
+        bad = await RoleTags().malls(G(RuntimeError("no reply")), (0, 0), "nauvis")
+        r = Runner(G({"materials": {}}))
+        none = await r.from_malls({"inserter": 5})
+        return a, b, g.calls, bad, none
+    a, b, calls, bad, none = _a.run(run())
+    check("role tags: malls nearest first, from wherever the serf is; the tags are read once a minute",
+          [m["text"] for m in a] == ["serf:mall near", "serf:mall far"] and round(b[0]["d"]) == 50
+          and calls == ["tags"], (a, b, calls))
+    check("role tags: an unreadable tags reply means no malls; with no mall, getting items does nothing new",
+          bad == [] and none == {}, (bad, none))
+    rec = {"iron-gear-wheel": {"category": "crafting", "ingredients": {"iron-plate": 2}, "makes": 1},
+           "inserter": {"category": "crafting",
+                        "ingredients": {"electronic-circuit": 1, "iron-gear-wheel": 1, "iron-plate": 1}, "makes": 1},
+           "iron-plate": {"category": "smelting", "ingredients": {"iron-ore": 1}, "makes": 1}}
+    can, takes, crafts = mall_craft_plan("inserter", 5, {}, {"iron-gear-wheel": 3, "electronic-circuit": 10,
+                                                             "iron-plate": 100}, rec)
+    check("mall crafting: ready-made ingredients first, the rest crafted from mall plates, lowest level first",
+          can == 5 and takes == {"electronic-circuit": 5, "iron-gear-wheel": 3, "iron-plate": 9}
+          and crafts == [("iron-gear-wheel", 2), ("inserter", 5)], (can, takes, crafts))
+    can, takes, crafts = mall_craft_plan("inserter", 5, {"iron-plate": 4}, {"iron-plate": 100}, rec)
+    check("mall crafting: nothing when the malls can't make it (no circuits), and the pockets go first",
+          (can, takes) == (0, {}) and mall_craft_plan("iron-gear-wheel", 5, {"iron-plate": 4}, {"iron-plate": 100},
+                                                     rec)[1] == {"iron-plate": 6})
+
+
+def test_mall_wait():
+    import asyncio as _a
+    import time as _t
+    from jev import steps as st
+    from jev.roletags import RoleTags
+
+    class G:
+        surface = "nauvis"
+        name = "serf"
+
+        def __init__(self, ents, out=0):
+            self.ents, self.out, self.inv, self.said, self.calls = ents, out, {}, [], []
+
+        async def call(self, op, **kw):
+            self.calls.append(op)
+            if op == "tags":
+                return {"tags": [{"text": "serf:mall", "x": 300, "y": 0}]}
+            if op == "sources":
+                n = self.out
+                return {"sources": {"stone-furnace": [{"p": [306.5, 2.5], "n": n}] if n else []}}
+            return {}
+
+        async def scan(self, center=None, radius=24, **_):
+            self.calls.append("scan")
+            return {"ents": self.ents}
+
+        async def me(self):
+            return {"position": [0, 0], "inventory": dict(self.inv)}
+
+        async def run(self, a, timeout=None, **_):
+            if a.get("op") == "take":
+                k = min(self.out, int(a.get("count") or self.out))
+                self.out -= k
+                self.inv["stone-furnace"] = self.inv.get("stone-furnace", 0) + k
+            return {"ok": True, "msg": "ok"}
+
+        async def say(self, text):
+            self.said.append(text)
+
+    clock = [1000.0]
+    real = (_t.time, _t.monotonic, _a.sleep)
+
+    async def sleep(d, result=None):
+        clock[0] += d
+        await real[2](0)
+
+    machine = {"n": "assembling-machine-1", "t": "assembling-machine", "x": 306.5, "y": 2.5, "r": "stone-furnace"}
+    ghost = dict(machine, ghost=True, r="inserter")
+    far = dict(machine, x=400.5, r="inserter")
+    _t.time = _t.monotonic = lambda: clock[0]
+    _a.sleep = sleep
+    try:
+        async def run():
+            rt = RoleTags()
+            g = G([machine, ghost, far])
+            mall = {"x": 300.0, "y": 0.0}
+            made = (await rt.makers(g, mall, "stone-furnace"), await rt.makers(g, mall, "inserter"))
+            scans = g.calls.count("scan")
+            stopped = st.Runner(G([machine]))
+            t0 = clock[0]
+            gave = await stopped.wait_at_mall([("stone-furnace", 5)])
+            waited = clock[0] - t0
+            again = await stopped.wait_at_mall([("stone-furnace", 5)])
+            ready = st.Runner(G([machine], out=7))
+            got = await ready.wait_at_mall([("boiler", 1), ("stone-furnace", 5)])
+            none = await st.Runner(G([])).wait_at_mall([("stone-furnace", 5)])
+            told = st.Runner(G([machine]))
+            told.abort = lambda: True
+            t1 = clock[0]
+            await told.wait_at_mall([("stone-furnace", 5)])
+            return made, scans, gave, waited, again, stopped.g.said, got, ready.g.inv, none, clock[0] - t1, told.g.said
+        made, scans, gave, waited, again, said, got, inv, none, stop_secs, stop_said = _a.run(run())
+    finally:
+        _t.time, _t.monotonic, _a.sleep = real
+    check("mall wait: a mall makes what a machine inside it has set (ghosts and machines past 48 tiles don't count); "
+          "one scan a minute", made == ([(306.5, 2.5)], []) and scans == 1, (made, scans))
+    check("mall wait: a stopped mall is waited on for 3 minutes, said once, then mining is said; no second wait soon",
+          gave is None and 170 <= waited <= 190 and again is None and len(said) == 2
+          and "stone-furnace" in said[0] and "min" in said[1], (gave, waited, again, said))
+    check("mall wait: output is taken as it comes; the first thing in the chain a mall makes is waited for",
+          got == ("stone-furnace", 5) and inv.get("stone-furnace") == 5, (got, inv))
+    check("mall wait: no mall that makes it, no wait; a stop ends the wait at once and says nothing about mining",
+          none is None and stop_secs < 1 and len(stop_said) == 1, (none, stop_secs, stop_said))
+
+
+class _MallWorld:
+    """A small fake game for the mall regressions: chests and assembling machines (a machine with `per_min` restocks
+    its output on the fake clock), map tags, a mod `fetch` that takes from the nearest holder within 1,500 tiles and
+    can't craft (no plates anywhere), and no robots."""
+    surface = "nauvis"
+    name = "serf"
+
+    def __init__(self, clock, chests, tags):
+        self.clock, self.last, self.chests, self.said, self.mined, self.calls = clock, clock[0], chests, [], [], []
+        self.tags = [dict(t) for t in tags]
+        self.inv, self.pos = {}, [0.0, 0.0]
+
+    def sync(self):
+        dt, self.last = self.clock[0] - self.last, self.clock[0]
+        for c in self.chests:
+            if c.get("per_min"):
+                c["made"] = c.get("made", 0.0) + c["per_min"] * dt / 60
+                k = int(c["made"])
+                c["made"] -= k
+                c["items"][c["r"]] = c["items"].get(c["r"], 0) + k
+
+    def near(self, item, x, y, r):
+        out = [c for c in self.chests if c["items"].get(item, 0) > 0 and math.hypot(c["x"] - x, c["y"] - y) <= r]
+        return sorted(out, key=lambda c: math.hypot(c["x"] - x, c["y"] - y))
+
+    def give(self, c, item, n):
+        n = min(n, c["items"].get(item, 0))
+        c["items"][item] -= n
+        self.inv[item] = self.inv.get(item, 0) + n
+        self.pos = [c["x"], c["y"]]
+
+    async def me(self):
+        self.sync()
+        return {"position": list(self.pos), "inventory": dict(self.inv), "surface": "nauvis"}
+
+    async def run(self, a, timeout=None, **_):
+        self.sync()
+        op = a.get("op")
+        if op == "fetch":
+            item, want = a["item"], int(a.get("count") or 1)
+            for c in self.near(item, self.pos[0], self.pos[1], 1500):
+                self.give(c, item, want - self.inv.get(item, 0))
+            ok = self.inv.get(item, 0) >= want
+            return {"ok": ok, "msg": f"have {want} {item}" if ok else f"can't get {want} {item}"}
+        if op == "take":
+            c = next((c for c in self.chests if abs(c["x"] - a["x"]) < 1 and abs(c["y"] - a["y"]) < 1), None)
+            if c:
+                self.give(c, a["item"], int(a.get("count") or 1))
+            return {"ok": bool(c), "msg": "took"}
+        if op == "mine":
+            self.mined.append(a.get("item"))
+            self.inv[a["item"]] = self.inv.get(a["item"], 0) + int(a.get("count") or 1)
+            return {"ok": True, "msg": "mined"}
+        if op in ("grab", "craft", "request"):
+            return {"ok": False, "msg": "nothing"}
+        return {"ok": True, "msg": "ok"}
+
+    async def act(self, acts, **_):
+        self.jobs = [await self.run(a) for a in acts]
+        return list(range(len(acts)))
+
+    async def wait_job(self, jid, timeout=None):
+        return self.jobs[jid]
+
+    async def cancel(self, *a, **k):
+        return None
+
+    async def say(self, text):
+        self.said.append(text)
+
+    async def scan(self, center=None, radius=24, **_):
+        return await self.call("scan", center=center, radius=radius)
+
+    async def call(self, op, **kw):
+        self.sync()
+        self.calls.append(op)
+        if op == "tags":
+            c = kw.get("center") or [0, 0]
+            out = sorted(self.tags, key=lambda t: math.hypot(t["x"] - c[0], t["y"] - c[1]))
+            return {"tags": out[:int(kw.get("limit") or 60)], "total": len(out)}
+        if op == "scan":
+            cx, cy = kw["center"]
+            return {"ents": [{"n": "assembling-machine-1", "x": c["x"], "y": c["y"], "r": c["r"]} for c in self.chests
+                             if c.get("r") and abs(c["x"] - cx) <= kw["radius"] and abs(c["y"] - cy) <= kw["radius"]]}
+        if op == "sources":
+            res, tot = {}, {}
+            for i in kw.get("items") or []:
+                lst = [{"p": [c["x"], c["y"]], "n": c["items"][i]} for c in self.near(i, kw["x"], kw["y"], kw["radius"])]
+                res[i], tot[i] = lst[:int(kw.get("limit") or 5)], sum(s["n"] for s in lst)
+            return {"sources": res, "totals": tot}
+        if op == "query" and kw.get("what") == "materials":
+            tot = {}
+            for c in self.chests:
+                for i, n in c["items"].items():
+                    tot[i] = tot.get(i, 0) + n
+            return {"materials": tot}
+        return {}
+
+
+def _mall_run(world_fn, coro_fn):
+    """Run coro_fn(runner) against a _MallWorld on a fake clock; returns (result, world, fake seconds)."""
+    import asyncio as _a
+    import time as _t
+    from jev import steps as st
+    clock = [5000.0]
+    real = (_t.time, _t.monotonic, _a.sleep)
+
+    async def sleep(d, result=None):
+        clock[0] += float(d)
+        await real[2](0)
+    _t.time = _t.monotonic = lambda: clock[0]
+    _a.sleep = sleep
+    try:
+        w = world_fn(clock)
+        rn = st.Runner(w)
+        rn.recipes = {"stone-furnace": {"category": "crafting", "ingredients": {"stone": 5}, "makes": 1},
+                      "iron-gear-wheel": {"category": "crafting", "ingredients": {"iron-plate": 2}, "makes": 1},
+                      "inserter": {"category": "crafting", "ingredients": {"iron-gear-wheel": 1, "iron-plate": 1},
+                                   "makes": 1},
+                      "iron-plate": {"category": "smelting", "ingredients": {"iron-ore": 1}, "makes": 1}}
+        t0 = clock[0]
+        r = _a.run(coro_fn(rn))
+        return r, w, clock[0] - t0
+    finally:
+        _t.time, _t.monotonic, _a.sleep = real
+
+
+def test_mall_wait_every_way():
+    """Step 5 (wait at a mall that makes the item) applies to every way of getting items, not only before mining:
+    a fetch step, a craft step, stock, and an ensure with no mining path (gears from plates nobody has) all wait at
+    a mall that makes the item but has run out (eval defect 1, 2026-12-17)."""
+    mall = {"text": "serf:mall", "x": 300.0, "y": 0.0}
+
+    def world(recipe, per_min):
+        return lambda clock: _MallWorld(clock, [{"x": 306.5, "y": 2.5, "items": {}, "r": recipe, "per_min": per_min}],
+                                        [mall])
+    ways = {"fetch step": ("stone-furnace", lambda rn: rn.run({"do": "fetch", "item": "stone-furnace", "count": 5})),
+            "ensure, no mining path": ("iron-gear-wheel", lambda rn: rn.ensure("iron-gear-wheel", 5)),
+            "craft step": ("iron-gear-wheel", lambda rn: rn.run({"do": "craft", "recipe": "iron-gear-wheel",
+                                                                 "count": 5})),
+            "stock": ("iron-gear-wheel", lambda rn: rn.stock({"iron-gear-wheel": 5}))}
+    for way, (item, fn) in ways.items():
+        r, w, secs = _mall_run(world(item, 6), fn)
+        ok = r == {} if way == "stock" else r.get("ok")
+        said = " ".join(w.said)
+        check(f"mall wait, every way of getting items ({way}): for what a mall makes but has run out of, it waits "
+              "there for its output and says so", ok and w.inv.get(item, 0) >= 5 and secs <= 240 and not w.mined
+              and "mall" in said and item in said, (way, r, w.inv, secs, w.said))
+    r, w, secs = _mall_run(world("stone-furnace", 0), ways["fetch step"][1])
+    check("mall wait, every way: a stopped mall is waited on about 3 minutes, then the fetch fails without claiming "
+          "it mines (nothing mines after a fetch step)", not r.get("ok") and 170 <= secs <= 190 and len(w.said) == 2
+          and "mine" not in w.said[1].lower() and "3 min" in w.said[1], (r, secs, w.said))
+    r, w, secs = _mall_run(world("inserter", 6), ways["fetch step"][1])
+    check("mall wait, every way: a mall that doesn't make the item is no reason to wait",
+          not r.get("ok") and secs < 1 and not w.said, (r, secs, w.said))
+    r, w, secs = _mall_run(lambda clock: _MallWorld(clock, [], []), ways["fetch step"][1])
+    check("mall wait, every way: with no mall, a failing fetch fails at once as before",
+          not r.get("ok") and secs < 1 and not w.said and w.calls.count("tags") == 1, (r, secs, w.said, w.calls))
+
+
+def test_mall_every_mall():
+    """Every mall on the planet, nearest first, at any distance (Martin's Q2: "All malls first"): no cap on how many
+    malls are looked at, and a planet with more tags than one read returns still has all its malls read (eval
+    defect 2, 2026-12-17)."""
+    import asyncio as _a
+    from jev.roletags import READ_LIMIT, RoleTags
+    malls = [{"text": f"serf:mall m{i}", "x": 300.0 + 200 * i, "y": 0.0} for i in range(9)]
+    junk = [{"text": f"tag {i}", "x": i / 10, "y": 0.0} for i in range(READ_LIMIT + 100)]  # nearer than any mall
+
+    def world(clock):
+        return _MallWorld(clock, [{"x": 1904.5, "y": 2.5, "items": {"inserter": 50}},
+                                  {"x": 20.5, "y": 0.5, "items": {"inserter": 50}}], malls + junk)
+    r, w, _ = _mall_run(world, lambda rn: rn.ensure("inserter", 10))
+    check("every mall: a ninth mall (1,600 tiles off, past 500 nearer tags) is used before a plain chest",
+          r.get("ok") and w.chests[0]["items"]["inserter"] == 40 and w.chests[1]["items"]["inserter"] == 50
+          and w.calls.count("tags") == 2, (r, w.chests, w.calls.count("tags")))
+    w2 = _MallWorld([0.0], [], malls + junk)
+    found = _a.run(RoleTags().malls(w2, (0, 0), "nauvis"))
+    check("every mall: RoleTags.malls lists all nine, nearest first",
+          [m["text"] for m in found] == [m["text"] for m in malls], [m["text"] for m in found])
+    w3 = _MallWorld([0.0], [], malls[:2])
+    _a.run(RoleTags().malls(w3, (0, 0), "nauvis"))
+    check("every mall: a planet with few tags is read in one call", w3.calls == ["tags"], w3.calls)
+
+
+def test_mall_planner_text():
+    import asyncio as _a
+    from types import SimpleNamespace
+    from jev.actor import Actor
+    from jev.roletags import RoleTags, planner_words
+
+    class G:
+        surface = "nauvis"
+
+        def __init__(self, tags, chests):
+            self.tags, self.chests, self.calls = tags, chests, []  # chests: [(x, y, {item: n}, recipe)]
+
+        async def me(self):
+            return {"position": [0, 0], "inventory": {}, "surface": "nauvis"}
+
+        async def scan(self, center=None, radius=24, **_):
+            self.calls.append("scan")
+            return {"ents": [{"n": "assembling-machine-1", "x": x, "y": y, "r": r}
+                             for x, y, _i, r in self.chests if r and abs(x - center[0]) <= radius]}
+
+        async def call(self, op, **kw):
+            self.calls.append(op)
+            if op == "tags":
+                return {"tags": self.tags}
+            if op == "query":
+                tot = {}
+                for _x, _y, items, _r in self.chests:
+                    for i, n in items.items():
+                        tot[i] = tot.get(i, 0) + n
+                return {"materials": tot}
+            if op == "sources":
+                self.asked = list(kw["items"])
+                near = [c for c in self.chests if math.hypot(c[0] - kw["x"], c[1] - kw["y"]) <= kw["radius"]]
+                return {"totals": {i: sum(c[2].get(i, 0) for c in near) for i in kw["items"]}}
+            return {}
+
+    def words(g):
+        me = SimpleNamespace(g=g, runner=SimpleNamespace(roletags=RoleTags()), log=lambda *_: None)
+        return _a.run(Actor._malls_words(me))
+
+    chests = [(304.5, 2.5, {"iron-gear-wheel": 100, "inserter": 12}, None), (306.5, 2.5, {}, "stone-furnace"),
+              (20.5, 0.5, {"iron-plate": 50}, None)]
+    g = G([{"text": "serf:mall main\nmall", "x": 300.0, "y": 0.0}], chests)
+    text = words(g)
+    check("mall planner text: where the mall is ([gps] of its tag), what it holds and makes, any distance away",
+          "[gps=300,0]" in text and "100 iron-gear-wheel, 12 inserter" in text and "make stone-furnace" in text
+          and '"main mall"' in text and "iron-plate" not in text.split("holds")[1].split("\n")[0], text)
+    check("mall planner text: says to take from the mall rather than mine, and to wait there before mining",
+          "mine" in text and "wait" in text and "\n- the mall" in text, text)
+    plain = G([{"text": "mall", "x": 300.0, "y": 0.0}, {"text": "serf:mallard", "x": 1.0, "y": 1.0}], chests)
+    check("mall planner text: no serf:mall tag (a plain mall tag, serf:mallard), no mall lines and no lookups",
+          words(plain) == "" and plain.calls == ["tags"], plain.calls)
+    two = planner_words([{"x": -600.4, "y": 0.04, "text": "serf:mall", "d": 600, "holds": {}, "makes": []},
+                         {"x": "?", "y": 0}])
+    check("mall planner text: a mall holding nothing says so; a bad entry is skipped; no exponents or -0 in [gps]",
+          "[gps=-600.4,0]" in two and "nothing right now" in two and two.count("\n- the mall") == 1, two)
+    check("mall planner text: no malls, no text", planner_words([]) == "")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
