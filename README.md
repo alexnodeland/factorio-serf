@@ -90,7 +90,7 @@ until 2026-11-01; `lab/` holds the question tests from then.
 
 Every player who wants a serf brings their own: they install the app as above and run `serf` on their own computer,
 with their own Claude login. In the game, `/serf add` brings yours in next to you (named `serf`, or `<you>-serf` if
-someone else's already is). Your serf takes orders only from you, and to you it's always `@serf`. Others can see it
+someone else's already is). Your serf takes orders only from you, and to you it's always `@serf`. `@serf help` lists everything you can say to it in chat; `/serf help`, the /serf commands. Others can see it
 work but can't spend your Claude usage (`@serf messaging anyone`, or starting with `serf --share`, lets anyone who
 names it give it orders). The mod keeps serfs
 from taking over each other, and the server can cap how many each player has (mod setting).
@@ -114,7 +114,7 @@ Who can message your serfs is up to you, and it's kept for every world:
 - `@serf messaging anyone`: other players and their serfs too. Another player who names one of your serfs asks it
   for work, which runs after your own orders; they can change or stop only what they asked for, and they hear in
   chat how it ended. Other players' serfs can send yours notes and jobs (not questions), a few every ten minutes per
-  player. That part needs serf mod 0.4.2 in the game, for everyone in it; on an older mod, other players still can.
+  player. That part needs serf mod 0.4.2 or later in the game, for everyone in it; on an older mod, other players still can.
 - `@serf messaging off`: no messages between serfs.
 
 **Profiles** give a serf a role: instructions its planner reads alongside its own, like a system prompt. A profile

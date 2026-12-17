@@ -152,6 +152,26 @@ def parse_settings(msg: str) -> tuple[str, str] | None:
     return None
 
 
+# "@serf help": what a player can say to their serfs, in chat (the mod's "/serf help" covers the /serf commands and
+# points here, so this list grows with the app and needs no new mod).
+HELP = (
+    "talk to me: @serf <what to do> (with several serfs, the one you talked with last, or a free one); @<name> for one "
+    "of them, @all for all of us. stop drops everything; @<name> cancel #3 drops one order.",
+    "serfs: /serf add [name] brings in one more (named builder, miner, defender or ops, it takes that role); /serf "
+    "remove [name] sends one away (you get its items); /serf leave or join [name]; /serf tasks (Ctrl+Shift+J) shows "
+    "what each is doing; /serf list; /serf learn [name] teaches the blueprint you hold.",
+    "profiles: @serf profiles lists them; @<name> profile <profile> gives a serf a role (profile none clears it); "
+    "@serf profile show <profile>; @serf profile new <profile>: <instructions>, or edit the same way; @serf profile "
+    "delete <profile>.",
+    "messaging: @serf messaging own lets your serfs message each other and ask each other for work (the default); "
+    "anyone lets other players and their serfs ask too, after your own orders; off stops it. @serf messaging says "
+    "which it is.",
+    "settings: @serf settings; @serf set effort low|medium|high|max; @serf use opus|sonnet|haiku|fable (the planner); "
+    "@serf set quick <model> (quick reads). A line starting with ! is a note for the developers.",
+)
+HELP_LINE = re.compile(r"\s*(?:@\S+[\s,:]*)+(?:help|commands|what can (?:i|you) say)\W*", re.I)
+
+
 def names_serf(msg: str, name: str) -> bool:
     """Whether a chat line names this serf: @name anywhere, or the name as its first word. A whole name only:
     "@bob-serf" isn't "@bob-serf2", and "serf-2 do X" isn't for "serf"."""
@@ -774,6 +794,12 @@ class Actor(FastPaths):
         if mine and owner and (named or re.search(r"@(?:serf|all)\b", msg, re.I)) and await self._profile_command(msg):
             return
         if mine and owner and (named or re.search(r"@serf\b", msg, re.I)) and await self._team_command(msg):
+            return
+        if mine and (named or re.search(r"@(?:serf|all)\b", msg, re.I)) and HELP_LINE.fullmatch(msg):
+            crew = self._crew()  # (one list in chat, not one from each serf)
+            if "@all" not in msg.lower() or crew[0] is self:
+                for line in HELP:
+                    await self.g.say(line)  # (Game.say: a list isn't talk, and its words mustn't arm anything)
             return
         if mine and owner and (named or re.search(r"@serf\b", msg, re.I)) and await self._settings_command(msg):
             return

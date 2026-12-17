@@ -2624,6 +2624,28 @@ def test_messaging_anyone_command_and_hub():
           all(got), got)
 
 
+def test_help_in_chat():
+    """@serf help lists what a player can say: once (not one list per serf), no model call, owner only."""
+    import asyncio as _a
+    from jev.actor import HELP
+
+    async def run():
+        team, miner, builder, reads = _messaging_team()
+        await miner._on_chat({"player": "alex", "message": "@serf help"})
+        r1 = miner.g.said == list(HELP) and not reads
+        for a in (miner, builder):
+            await a._on_chat({"player": "alex", "message": "@all help"})
+        r2 = (len(miner.g.said) + len(builder.g.said)) == 2 * len(HELP)  # (one more list, from one of them)
+        n = len(miner.g.said)
+        await miner._on_chat({"player": "bob", "message": "@miner help"})
+        r3 = len(miner.g.said) == n + 1 and miner.g.said[-1].startswith("@bob I'm alex's serf")  # not the list
+        r4 = all(x in " ".join(HELP) for x in ("cancel #", "profile new", "messaging own", "anyone", "set effort",
+                                               "/serf add [name]", "@all"))
+        return [r1, r2, r3, r4, not reads]
+    got = _a.run(run())
+    check("@serf help: the list once, no model call, owner only, and it covers what was added", all(got), got)
+
+
 def test_profile_commands_parse():
     from jev.profiles import parse_command as p
     cases = [
