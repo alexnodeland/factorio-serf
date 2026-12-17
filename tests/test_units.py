@@ -3539,6 +3539,138 @@ def test_messaging_far_question_not_folded():
           len(got) == 2 and got[1] == ("visitor asks: gears?", "visitor") and "and now?" in got[0][0], got)
 
 
+class _BeltWorld:
+    """A small fake game for hand-grabbing off belts: the mod's grab op (the nearest belt carrying the item within 64
+    tiles of x,y or of the serf, everything in reach, at most 30 s a call), belts that refill on the fake clock, no
+    chests. Every op is recorded, so a test can see it only ever grabbed."""
+    name, surface = "serf", "nauvis"
+
+    def __init__(self, clock, belts):
+        self.clock, self.last, self.belts = clock, clock[0], [dict(b) for b in belts]
+        self.inv, self.pos, self.ops, self.grabs, self.said = {}, [0.0, 0.0], [], [], []
+
+    def sync(self):
+        dt, self.last = self.clock[0] - self.last, self.clock[0]
+        for b in self.belts:
+            b["stock"] += b.get("rate", 0) * dt
+
+    async def me(self):
+        self.sync()
+        return {"position": list(self.pos), "inventory": dict(self.inv), "surface": "nauvis"}
+
+    async def run(self, a, timeout=None, **_):
+        self.sync()
+        self.ops.append(a.get("op"))
+        if a.get("op") != "grab":
+            return {"ok": False, "msg": "can't"}
+        item, want = a["item"], int(a.get("count") or 50)
+        c = (a["x"], a["y"]) if a.get("x") is not None else tuple(self.pos)
+        near = [b for b in self.belts if b["item"] == item and int(b["stock"]) > 0
+                and math.hypot(b["x"] - c[0], b["y"] - c[1]) <= 64]
+        self.grabs.append(c)
+        if not near:
+            return {"ok": False, "msg": f"no belt within 64 tiles carries {item}"}
+        b = min(near, key=lambda b: math.hypot(b["x"] - self.pos[0], b["y"] - self.pos[1]))
+        self.pos = [b["x"], b["y"]]
+        got, t0 = 0, self.clock[0]
+        while True:
+            self.sync()
+            n = min(int(b["stock"]), want - got)
+            b["stock"] -= n
+            got += n
+            if got >= want or self.clock[0] - t0 >= 30:
+                break
+            self.clock[0] += 1
+        self.inv[item] = self.inv.get(item, 0) + got
+        return {"ok": True, "msg": f"grabbed {got} {item} off belts", "got": got} if got else \
+            {"ok": False, "msg": "nothing to grab within reach"}
+
+    async def call(self, op, **kw):
+        return {}
+
+    async def act(self, acts, **_):
+        return []
+
+    async def say(self, text):
+        self.said.append(text)
+
+
+def test_grab_reach():
+    """Hand-grabbing for an item (stage 4, Martin: "raise the radius to 128 for hand grabbing, and give it 2 mins of
+    grab time"): a belt up to 128 tiles off in any direction is found by searching around a ring of points (the mod
+    searches 64 around each), one past that is left alone, a slow belt is grabbed from for about 2 minutes in all,
+    it stops as soon as it has enough, and the only op it sends is grab."""
+    import asyncio as _a
+    import time as _t
+    from jev import steps as st
+
+    def run(belts, want):
+        clock = [7000.0]
+        real = (_t.time, _t.monotonic, _a.sleep)
+
+        async def sleep(d, result=None):
+            clock[0] += float(d)
+            await real[2](0)
+        _t.time = _t.monotonic = lambda: clock[0]
+        _a.sleep = sleep
+        try:
+            w = _BeltWorld(clock, belts)
+            r = _a.run(st.Runner(w).grab_belts("iron-plate", want))
+            return r, w, clock[0] - 7000.0
+        finally:
+            _t.time, _t.monotonic, _a.sleep = real
+
+    far = [run([{"x": x, "y": y, "item": "iron-plate", "stock": 60}], 50)
+           for x, y in ((100.5, 0.5), (-0.5, -120.5), (88.5, 88.5), (-90.5, 85.5))]
+    check("grab reach: a belt up to 128 tiles off in any direction is found and grabbed from",
+          all(r.get("ok") and w.inv.get("iron-plate") == 50 for r, w, _ in far), [(r, w.grabs) for r, w, _ in far])
+    centres = far[0][1].grabs
+    check("grab reach: it searches around the serf and a ring of 16 points 63.5 tiles out, so no circle of 64 reaches "
+          "past 128", len(centres) >= 2 and centres[0] == (0.0, 0.0)
+          and all(abs(math.hypot(x, y) - 63.5) < 0.2 and math.hypot(x, y) + 64 <= st.GRAB_REACH
+                  for x, y in centres[1:]), centres)
+    r, w, secs = run([{"x": 200.5, "y": 0.5, "item": "iron-plate", "stock": 60}], 50)
+    check("grab reach: a belt 200 tiles off is left alone: nothing grabbed, one search round, no waiting",
+          not r.get("ok") and not w.inv and len(w.grabs) == 17 and secs == 0 and "128" in r.get("msg", ""),
+          (r, w.grabs, secs))
+    # (eval-fix, stage 4: the first ring sat 74 tiles out and took from a belt 137.5 tiles off.) Just past 128, in
+    # line with a ring point (straight out, diagonal) or between two: left alone.
+    past = [run([{"x": x, "y": y, "item": "iron-plate", "stock": 60}], 50)
+            for x, y in ((128.5, 0.5), (130.5, 0.5), (135.5, 0.5), (137.5, 0.5), (91.5, 91.5), (-0.5, -129.5),
+                         (119.5, 48.5))]
+    check("grab reach: a belt just past 128 tiles (128.5 to 137.5, any direction) is left alone",
+          all(not r.get("ok") and not w.inv.get("iron-plate") for r, w, _ in past),
+          [(r, w.inv) for r, w, _ in past])
+    r, w, secs = run([{"x": 20.5, "y": 0.5, "item": "iron-plate", "stock": 5, "rate": 0.5}], 100)
+    check("grab reach: a slow belt is grabbed from for about 2 minutes in all, then it stops with what it got",
+          r.get("ok") and 55 <= w.inv.get("iron-plate", 0) <= 75 and 110 <= secs <= 150, (r, w.inv, secs))
+    r, w, secs = run([{"x": 20.5, "y": 0.5, "item": "iron-plate", "stock": 200}], 30)
+    check("grab reach: with enough on the belt it stops at once (one grab)",
+          r.get("ok") and w.inv.get("iron-plate") == 30 and len(w.grabs) == 1 and secs == 0, (r, w.grabs, secs))
+    r, w, secs = run([{"x": 20.5, "y": 0.5, "item": "iron-plate", "stock": 30}], 100)
+    check("grab reach: a belt that runs dry is waited on briefly (20 s), not for the whole 2 minutes",
+          r.get("ok") and w.inv.get("iron-plate") == 30 and secs <= 60, (r, w.inv, secs))
+    allops = [op for _, w, _ in far for op in w.ops]
+    check("grab reach: it only grabs (never mines, rotates, places or removes anything)",
+          set(allops) == {"grab"}, allops)
+
+
+def test_planner_prefers_belts():
+    """The planner's instructions say to take items off belts (the serf grabs them by hand) rather than mine ore for
+    them, and that the belts stay as they are."""
+    import re
+    import tempfile
+    from jev.thinker import Thinker
+
+    async def on_plan(plan, req):
+        pass
+    text = Thinker("serf", {}, on_plan, Path(tempfile.mkdtemp()))._system_prompt()
+    hit = [x for x in re.split(r"(?<=[.!?])\s+", text)
+           if "belt" in x and re.search(r"rather than mining", x) and "never changing the belts" in x]
+    check("planner: one sentence says to take items off belts rather than mine ore, without changing the belts",
+          len(hit) == 1, hit)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

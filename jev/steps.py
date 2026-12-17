@@ -26,6 +26,20 @@ FUELS = ("coal", "wood", "solid-fuel")
 MINEABLE = {"wood": "tree", "iron-ore": "iron-ore", "copper-ore": "copper-ore", "stone": "stone", "coal": "coal"}
 PLACE_ITEM = {"straight-rail": "rail", "curved-rail-a": "rail", "curved-rail-b": "rail"}
 
+# Hand-grabbing off belts (Runner.grab_belts). The mod's grab searches 64 tiles around a point and gives up after
+# ~30 s; Martin: "raise the radius to 128 for hand grabbing, and give it 2 mins of grab time". The app gets there
+# without a mod change: it searches around the serf, then around a ring of GRAB_RING_N points GRAB_RING tiles out,
+# and calls grab again until the item's 2 minutes are spent or it has enough. 128 is a hard limit: a ring point plus
+# its 64-tile circle never reaches past GRAB_REACH (half a tile kept for the belt's own size), so no belt beyond 128
+# is ever used. Circles that stay inside 128 can't reach it exactly in every direction: straight out from a ring
+# point they reach 127.5, and halfway between two of the 16 points 125 (cardinal and diagonal directions are ring
+# points, where factory belts usually run).
+GRAB_REACH = 128      # tiles from the serf
+GRAB_SECS = 120       # per item needed, across every grab call for it
+GRAB_RING = GRAB_REACH - 64 - 0.5   # ring of search centres around the serf (the mod searches 64 around each)
+GRAB_RING_N = 16
+GRAB_IDLE = 20        # the belt it was grabbing from is empty right now: how long to wait for more on it
+
 
 # Upgrade families, lowest tier first. Upgrading into a belt tier upgrades the matching undergrounds and splitters too.
 TIERS = [["transport-belt", "fast-transport-belt", "express-transport-belt", "turbo-transport-belt"],
@@ -956,6 +970,64 @@ class Runner:
         self.log_fn({"t": t0, "kind": "stock", "need": short, "fails": fails, "secs": round(time.time() - t0, 1)})
         return fails
 
+    async def grab_belts(self, item: str, count: int) -> dict:
+        """Hand-grab item off belts until the pocket holds `count`: any belt carrying it up to GRAB_REACH tiles from
+        where the serf stands now, for up to GRAB_SECS in all. Only the mod's grab op: it takes items and never
+        changes a belt. ok when it got any (as the op itself reports a partial grab), with what it got in `got`."""
+        t0 = time.monotonic()
+        deadline = t0 + GRAB_SECS
+        try:
+            me = await self.g.me()
+            sx, sy = (float(v) for v in (me.get("position") or (0, 0))[:2])
+            self.inventory = me.get("inventory") or self.inventory
+        except Exception as e:  # noqa: BLE001
+            log.warning("grab: position read failed: %r", e)
+            return await self._act({"op": "grab", "item": item, "count": max(1, count - (self.inventory or {}).get(
+                item, 0))}, timeout=120)
+        centres = [(sx, sy)] + [(round(sx + GRAB_RING * math.cos(2 * math.pi * k / GRAB_RING_N), 1),
+                                 round(sy + GRAB_RING * math.sin(2 * math.pi * k / GRAB_RING_N), 1))
+                                for k in range(GRAB_RING_N)]
+        have0 = (self.inventory or {}).get(item, 0)
+        have = have0
+        if have >= count:
+            return {"ok": True, "msg": f"have {have} {item}", "got": 0}
+        last = None   # the centre whose belt it is grabbing from
+        idle = None   # since when that belt has had nothing on it
+        r = {"ok": False, "msg": f"no belt within {GRAB_REACH} tiles carries {item}"}
+        swept = False  # looked around the other centres after that belt ran dry
+        while have < count and time.monotonic() < deadline:
+            # once a belt is giving, stay with it; when it has been empty a while, look around the other centres once
+            if last is None:
+                order = centres
+            elif idle is None or time.monotonic() - idle < GRAB_IDLE:
+                order = [last]
+            else:
+                order, swept = [c for c in centres if c != last], True
+            g = None
+            for c in order:
+                g = await self._act({"op": "grab", "item": item, "count": count - have, "x": c[0], "y": c[1]},
+                                    timeout=120)
+                if g.get("ok") or not str(g.get("msg") or "").startswith("no belt"):
+                    break  # a belt around this point: it grabbed, or it couldn't (cancelled, pocket full, none came)
+                g = None   # nothing carries it around this point
+            have = (await self.refresh_inventory()).get(item, 0)
+            if g is not None and g.get("ok"):
+                last, idle, swept, r = c, None, False, g
+                continue
+            if g is not None:
+                r = g
+                break  # cancelled, a full pocket, or a belt it reached gave nothing in the op's own wait
+            if last is None or swept:
+                break  # no belt within reach carries it (any more)
+            idle = idle if idle is not None else time.monotonic()
+            await asyncio.sleep(max(0.0, min(2.0, deadline - time.monotonic())))
+        got = have - have0
+        if got > 0:
+            return {"ok": True, "msg": f"grabbed {got} {item} off belts" + (
+                f" (wanted {count - have0})" if have < count else "") + f" in {time.monotonic() - t0:.0f}s",
+                "got": got}
+        return r
+
     async def ensure(self, item: str, count: int, depth: int = 0, grab: bool = True, wanted: tuple = ()) -> dict:
         """Have at least count of item: storage first, then hand-crafting (the mod's fetch does both, fetching
         ingredients from storage too). If that fails: grab it, or its ingredients, off belts, then craft. An
@@ -978,7 +1050,7 @@ class Runner:
             return await self._mall_wait_done(mine_chain, r)
         inv = await self.refresh_inventory()
         short = count - inv.get(item, 0)
-        g = await self._act({"op": "grab", "item": item, "count": short}, timeout=120)
+        g = await self.grab_belts(item, count)
         if g.get("ok") and (await self.refresh_inventory()).get(item, 0) >= count:
             return g
         rec = (self.recipes or {}).get(item)
@@ -993,7 +1065,7 @@ class Runner:
                     break  # a wait at the mall brought it (or what it's for)
                 need = int(n) * runs
                 if inv.get(ing, 0) < need:
-                    gi = await self._act({"op": "grab", "item": ing, "count": need - inv.get(ing, 0)}, timeout=120)
+                    gi = await self.grab_belts(ing, need)
                     if not gi.get("ok"):
                         fi = await self._act({"op": "fetch", "item": ing, "count": need}, timeout=300)
                         if not fi.get("ok") and ing in MINEABLE:

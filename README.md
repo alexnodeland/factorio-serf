@@ -71,7 +71,10 @@ stops).
 It gets materials the way a player in a bot base does. When it stands in (or within 40 tiles of) a logistic
 network that has robots and holds the items, robots bring them. Otherwise it walks to chests, and it hand-crafts only
 what isn't stored on its planet. Robots are tried again when chests can't be walked to. Personal logistics need
-logistic robotics researched.
+logistic robotics researched. When storage can't supply an item, it takes it off belts by hand before crafting or
+mining: any belt carrying it up to 128 tiles away, in any direction, for up to 2 minutes per item it needs, stopping as
+soon as it has enough. A belt farther than 128 tiles is never used (between its 16 search directions the reach drops
+to about 125 tiles). It only takes items; it never moves, turns or removes a belt.
 
 **Role tags** tell the serfs what a place is for: a map tag whose text starts with `serf:` and a role word (any
 case; words after it are notes for people, `serf:mall main mall`). `serf:mall` marks a mall: every container and
