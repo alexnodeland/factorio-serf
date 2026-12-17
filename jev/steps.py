@@ -661,8 +661,7 @@ class Runner:
         """Get items from the malls (serf:mall map tags), after robots and before any other source. `need` is
         {item: total wanted in the pockets}. For each item still short:
           0. robots (`robots`; stock asks them itself, just before): when a network the serf is in or near has
-             logistic robots and holds the item, they bring it, so no walk to a mall (Alex, 17 Dec: robots first,
-             then the malls);
+             logistic robots and holds the item, they bring it, so no walk to a mall;
           1. pockets: when the nearest mall is over POCKET_FAR tiles away and what's carried could hand-craft at
              least POCKET_SHARE of what's short, hand-craft that much;
           2. every mall, nearest first, at any distance on this planet: take what it holds;

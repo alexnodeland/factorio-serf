@@ -783,7 +783,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
     </div>
   </div>
   <p>With <code>anyone</code>, a player who names one of your serfs asks it for work. They can change or stop only what they asked for, and they hear in chat how it ended.</p>
-  <p>A question from another player, or from their serf, is answered in a separate conversation that can only look around and reply, so their words never steer your serf. Their serf gets the answer as a note.</p>
+  <p>A question from another player, or from their serf, is answered in a separate conversation that can only look around and reply, so a question can't make your serf act. Their serf gets the answer as a note.</p>
   <p>Your <code>@all ...</code> also goes to one serf of each other player, as a job after their own orders, when their setting lets it in. <code>@all stop</code> tells those serfs to drop what you asked for. Settings, profile and help lines stay with your own serfs.</p>
   <div class="note"><strong>For your serfs and a friend's to message each other,</strong> both of you need <code>@serf messaging anyone</code>, and your friend needs this app (it has messaging). When your setting turns another player's serf away, you hear about it privately, once an hour per player.</div>
   <div class="note warn"><strong>Serfs never read each other's chat.</strong> A serf's chat line is printed for players only. To reach a serf, its planner uses a message; you can always talk to the other player.</div>
@@ -838,7 +838,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
   <h4>Joining a friend's game says the mods don't match</h4>
   <p>Use the exact zip the host uses. Factorio's sync downloads from the mod portal, which has only the original 0.4.0, so it can't fetch this mod and may switch yours off. After a sync, check that the serf mod is still on in the Mods menu.</p>
   <h4>On a Mac, looks around a busy base time out</h4>
-  <p>macOS won't send a UDP packet over 9 KB, and mods before 0.4.4 send big replies in bigger packets. The app tells you in chat when this applies. Mod 0.4.4 fixes it, though it hasn't been tested in a game yet, and everyone in the game needs it. Until then, running this in Terminal and restarting Factorio should get the replies through. It lasts until the Mac restarts.</p>
+  <p>macOS won't send a UDP packet over 9 KB, and mods before 0.4.4 send big replies in bigger packets. The app tells you in chat when this applies. Mod 0.4.4 fixes it, and 0.4.5 includes the fix, though neither has been tested in a game on a Mac yet, and everyone in the game needs the same one. Until then, running this in Terminal and restarting Factorio should get the replies through. It lasts until the Mac restarts.</p>
   <div class="copyline"><code>sudo sysctl -w net.inet.udp.maxdgram=65535</code><button class="copy" type="button">Copy</button></div>
   <h4>A friend's serfs can't reach mine</h4>
   <p>Both of you need <code>@serf messaging anyone</code>, and the friend needs this app. Serfs talking in chat don't count: they never read each other's lines.</p>
@@ -876,7 +876,9 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
       <li><strong>Profiles</strong>: builder, miner, defender, ops, and your own.</li>
       <li><strong>Serfs that message each other</strong>, with your choice of who may: your own, anyone, or no one.</li>
       <li><strong><code>@serf help</code></strong> in chat, and a fuller <code>/serf help</code>.</li>
-      <li><strong>Macs get big replies</strong> with mod 0.4.4.</li>
+      <li><strong>Malls</strong> marked with a <code>serf:mall</code> map tag, and belts up to 128 tiles away, as places to take items from.</li>
+      <li><strong><code>/serf add bob sonnet builder</code></strong> picks a serf's model and profile as it arrives.</li>
+      <li><strong>Macs get big replies</strong> with mod 0.4.4 or later.</li>
     </ul>
   </div>
 </section>

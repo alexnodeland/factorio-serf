@@ -3575,7 +3575,7 @@ class _RobotMallWorld(_MallWorld):
 
 
 def test_mall_robots_first():
-    """Robots, then the malls (Alex, 17 Dec): when a network around the serf holds the item, robots bring it and
+    """Robots, then the malls: when a network around the serf holds the item, robots bring it and
     nobody walks to a mall; when it holds none, the mall is used as before; with no mall tag, a fetch or craft step
     doesn't ask robots (as before malls)."""
     mall = {"text": "serf:mall", "x": 300.0, "y": 0.0}
