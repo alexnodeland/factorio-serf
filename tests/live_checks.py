@@ -2901,9 +2901,103 @@ return n""")
     await L.ev("storage.agents['serf'].char.get_main_inventory().clear() return true")
 
 
+
+# ---------------------------------------------------------------------------- stage 14: dumps (serf:dump tags)
+DUMP_TEXT = "serf:dump live check"
+
+
+async def _dump_tags_off(L: Live):
+    """Remove every serf:dump tag on nauvis: a dump is used at any distance, so one left behind would take every
+    later check's spares."""
+    await L.ev("""local s, f = game.surfaces.nauvis, game.forces.player
+for _, t in pairs(f.find_chart_tags(s)) do
+  if string.lower(t.text or ''):sub(1, 9) == 'serf:dump' then t.destroy() end
+end
+return true""")
+
+
+async def _dump_pockets(L: Live, x0: int, y0: int):
+    """The serf back at x0, y0 with full pockets: 2,000 iron plates (1,800 of them spare) and every other slot full of
+    pipes (buildings stay in the pockets)."""
+    free = await L.ev(f"""local c = storage.agents['serf'].char
+c.teleport({{ {x0} + 0.5, {y0} + 0.5 }}, game.surfaces.nauvis)
+local inv = c.get_main_inventory()
+inv.clear()
+inv.insert {{ name = 'iron-plate', count = 2000 }}
+inv.insert {{ name = 'pipe', count = inv.get_insertable_count('pipe') }}
+return inv.count_empty_stacks()""")
+    return int(free or 0)
+
+
+async def _dump_chests(L: Live, x0: int, y0: int) -> tuple[int, int]:
+    """(iron plates in the chest beside the serf, iron plates in the dump's chest)."""
+    got = await L.ev(f"""local s = game.surfaces.nauvis
+local function n(x, y)
+  local c = s.find_entities_filtered {{ name = 'iron-chest', position = {{ x, y }}, radius = 0.6 }}[1]
+  return c and c.get_item_count('iron-plate') or -1
+end
+return {{ n({x0} + 5.5, {y0} + 0.5), n({x0} + 304.5, {y0} + 2.5) }}""")
+    return int(got[0]), int(got[1])
+
+
+async def chk_dump_tidy(L: Live, state: dict):
+    """Stage 14: a serf with full pockets, an empty iron chest 5 tiles from it and a serf:dump tag 300 tiles off with
+    an iron chest 4 tiles from the tag. Tidy puts the spare iron plates in the dump's chest, not the chest beside it.
+    Then, with the dump's chest full, the spares go to the chest beside the serf and the serf says the dump is full."""
+    g = L.g
+    X0, Y0 = -3000, 5200
+    try:
+        await _mall_strip(L, X0, Y0)
+        await _dump_tags_off(L)
+        await L.ev(f"""local s, f = game.surfaces.nauvis, game.forces.player
+s.create_entity {{ name = 'iron-chest', position = {{ {X0} + 5.5, {Y0} + 0.5 }}, force = f }}
+s.create_entity {{ name = 'iron-chest', position = {{ {X0} + 304.5, {Y0} + 2.5 }}, force = f }}
+local tag = f.add_chart_tag(s, {{ position = {{ {X0} + 300, {Y0} }}, text = '{DUMP_TEXT}' }})
+if not tag then error('the serf:dump tag could not be added (chunk not charted?)') end
+return true""")
+        free = await _dump_pockets(L, X0, Y0)
+        await g.me()  # its planet, for the surface ops
+        recs: list[dict] = []
+        r = await Runner(g, recs.append).tidy()
+        near, dump = await _dump_chests(L, X0, Y0)
+        have = await L.ev("return storage.agents['serf'].char.get_item_count('iron-plate')")
+        tid = [x for x in recs if x.get("kind") == "tidy"]
+        check("dumptidy: with full pockets, the 1,800 spare iron plates go to the dump 300 tiles off, not the chest "
+              "beside the serf",
+              free == 0 and r and r.get("ok") and dump == 1800 and near == 0 and have == 200
+              and tid and tid[-1].get("in_dump", 0) >= 1 and not tid[-1].get("dump_full"),
+              (free, r and str(r.get("msg"))[:200], near, dump, have, tid[-1:]))
+
+        # the dump's chest full (filled with stone): the spares go where they went before, and the serf says why
+        await L.ev(f"""local c = game.surfaces.nauvis.find_entities_filtered {{ name = 'iron-chest',
+  position = {{ {X0} + 304.5, {Y0} + 2.5 }}, radius = 0.6 }}[1]
+c.insert {{ name = 'stone', count = c.get_inventory(defines.inventory.chest).get_insertable_count('stone') }}
+return true""")
+        free = await _dump_pockets(L, X0, Y0)
+        said: list[str] = []
+        say0 = g.say
+
+        async def say(text):
+            said.append(str(text))
+            return await say0(text)
+        g.say = say
+        try:
+            recs = []
+            r = await Runner(g, recs.append).tidy()
+        finally:
+            g.say = say0
+        near, dump = await _dump_chests(L, X0, Y0)
+        words = " ".join(said).lower()
+        check("dumptidy: the dump full, the spares go to the chest beside the serf and it says the dump is full",
+              free == 0 and r and r.get("ok") and near == 1800 and dump == 1800 and "dump" in words
+              and "full" in words, (free, r and str(r.get("msg"))[:200], near, dump, said))
+    finally:
+        await _dump_tags_off(L)
+        await _mall_cleanup(L, X0, Y0)
+
 CHECKS = {"mod041": chk_mod041, "escaperock": chk_escape_rocks, "progress": chk_progress, "ghosts": chk_ghost_dedup, "boilers": chk_boilers, "queue": chk_queue,
           "abort": chk_abort, "escape": chk_escape, "launch": chk_launch, "pocket": chk_full_pocket, "orphan": chk_orphan, "stall": chk_craft_stall, "positional": chk_positional, "contents": chk_mine_contents, "routewhy": chk_route_why, "detour": chk_route_detour, "routepocket": chk_route_pocket, "fetchfar": chk_fetch_far, "ugpair": chk_ug_pair, "fluidmix": chk_fluid_mix, "treeclear": chk_tree_clear, "waitresearch": chk_wait_research, "fluidports": chk_fluid_ports, "fluidports2": chk_fluid_ports2, "longcraft": chk_long_craft, "rate": chk_rate, "chunks": chk_chunks, "bus": chk_bus, "rowext": chk_row_extend, "busadopt": chk_bus_adopt, "porttaken": chk_fluid_port_taken, "beltend": chk_belt_end, "blockpipe": chk_block_pipe, "clearguard": chk_clear_guard, "clearworking": chk_clear_working, "pipegap": chk_pipe_gap, "auditlacks": chk_audit_lacks, "endref": chk_end_ref, "splitstart": chk_split_start, "powerbig": chk_power_big, "oreleft": chk_ore_left, "busfeed": chk_bus_feed, "tapopp": chk_tap_opposite, "pipes": chk_fluid_trace, "longpipe": chk_long_pipe, "supply": chk_supply, "supplyfar": chk_supply_far, "supplysilo": chk_supply_silo, "supplylines": chk_supply_lines, "supplylds": chk_supply_lds, "supplywalled": chk_supply_walled, "leavejoin": chk_leave_join, "capture": chk_capture, "hop": chk_hop, "learn": chk_learn, "storagefilter": chk_storage_filter, "board": chk_board, "tags": chk_tags, "sweep": chk_sweep, "request": chk_request, "requestwalk": chk_request_walk, "stockbots": chk_stock_bots, "fetchplanet": chk_fetch_planet, "wood": chk_wood, "escapemach": chk_escape_machines, "drillore": chk_drill_ore, "mallfar": chk_mall_far, "mallpart": chk_mall_part, "mallplanner": chk_mall_planner, "mallwait": chk_mall_wait, "beltfar": chk_belt_far, "beltnone": chk_belt_none,
-          "pickmarked": chk_pick_marked}
+          "pickmarked": chk_pick_marked, "dumptidy": chk_dump_tidy}
 
 
 async def main() -> int:

@@ -4555,6 +4555,110 @@ def test_marked_search_caps():
     check("pick_marked: a radius past 128 is cut to 128", "within 128 tiles of" in r.get("msg", ""), r)
 
 
+class _DumpWorld:
+    """A tiny game for tidy: chests {(x, y): {"room", "items", "refuse"}}, tags, a pocket counted in 100-item slots
+    (80 of them). `refuse` is the insert's failure message for that chest (a no-path walk, a filtered chest)."""
+    surface = "nauvis"
+    name = "serf"
+
+    def __init__(self, chests, tags, inv):
+        self.chests = {k: dict({"room": 10000, "items": {}, "refuse": ""}, **v) for k, v in chests.items()}
+        self.tags, self.inv, self.said, self.inserts = tags, dict(inv), [], []
+
+    async def me(self):
+        used = sum(-(-n // 100) for n in self.inv.values() if n > 0)
+        return {"position": [0.0, 0.0], "inventory": dict(self.inv), "surface": "nauvis", "free_slots": 80 - used}
+
+    async def say(self, text):
+        self.said.append(text)
+
+    async def scan(self, center=None, radius=24, **_):
+        c = center or (0, 0)
+        return {"ents": [{"n": "iron-chest", "t": "container", "x": x, "y": y, "free": min(48, v["room"] // 100)}
+                         for (x, y), v in self.chests.items() if abs(x - c[0]) <= radius and abs(y - c[1]) <= radius]}
+
+    async def call(self, op, **kw):
+        if op == "tags":
+            return {"tags": list(self.tags), "total": len(self.tags)}
+        return {}
+
+    async def run(self, a, timeout=None, **_):
+        if a.get("op") == "insert":
+            ch = self.chests.get((a["x"], a["y"]))
+            self.inserts.append((a["x"], a["y"]))
+            if ch["refuse"]:
+                return {"ok": False, "msg": ch["refuse"]}
+            n = min(int(a["count"]), self.inv.get(a["item"], 0), ch["room"])
+            self.inv[a["item"]] -= n
+            ch["room"] -= n
+            ch["items"][a["item"]] = ch["items"].get(a["item"], 0) + n
+            return {"ok": n > 0, "msg": f"inserted {n}" if n else "full"}
+        return {"ok": True, "msg": "ok"}
+
+
+def test_dump_tidy():
+    """serf:dump tags (stage 14): tidy's spares go to the dumps; what was just taken from a mall or dump stays."""
+    import asyncio as _a
+    from jev.roletags import RoleTags
+    from jev.steps import Runner
+    dump = {"text": "serf:dump", "x": 300.0, "y": 0.0}
+
+    async def tidy(w, **kw):
+        return await Runner(w).tidy(**kw)
+
+    w = _DumpWorld({(304.5, 0.5): {"refuse": "no path to 304.5,0.5"}, (306.5, 0.5): {}, (5.5, 0.5): {}}, [dump],
+                   {"iron-plate": 7500})
+    _a.run(tidy(w))
+    check("dump tidy: a dump it can't walk to isn't called full, its other chests aren't tried, the chest by the "
+          "serf takes the spares",
+          w.inserts[0] == (304.5, 0.5) and (306.5, 0.5) not in w.inserts and w.chests[(5.5, 0.5)]["items"]
+          and "couldn't put spares in the dump" in " ".join(w.said).lower(), (w.inserts, w.said))
+    w = _DumpWorld({(304.5, 0.5): {"refuse": "the storage chest at 304.5,0.5 is filtered to coal: ..."},
+                    (306.5, 0.5): {}, (5.5, 0.5): {}}, [dump], {"iron-plate": 7500})
+    _a.run(tidy(w))
+    check("dump tidy: a dump chest filtered to another item refuses it; the next chest in the dump takes it",
+          w.chests[(306.5, 0.5)]["items"].get("iron-plate", 0) > 0 and not w.chests[(5.5, 0.5)]["items"]
+          and not w.said, (w.chests, w.said))
+    w = _DumpWorld({(5.5, 0.5): {}}, [{"text": "serf:dump", "x": 300.0, "y": 0.0, "surface": "vulcanus"},
+                                      {"text": "serf:mall", "x": 300.0, "y": 0.0}], {"iron-plate": 7500})
+    _a.run(tidy(w))
+    check("dump tidy: another planet's dump and a far mall change nothing: the chest by the serf, no words",
+          w.chests[(5.5, 0.5)]["items"].get("iron-plate", 0) > 0 and not w.said, (w.chests, w.said))
+
+    # the no-loop guard: what a take or fetch took from a mall or dump chest is remembered, and isn't a spare
+    r = Runner(_DumpWorld({}, [], {}))
+    r._note_took({"op": "take", "x": 302.5, "y": 0.5}, {"ok": True, "msg": "took 7300 iron-gear-wheel, 20 "
+                                                                       "assembling-machine-2 from iron-chest"})
+    r._note_took({"op": "fetch", "item": "iron-plate", "count": 500},
+                 {"ok": True, "msg": "have 500 iron-plate; took 300 iron-plate from iron-chest at 304.5,2.5, 200 "
+                                     "iron-plate from wooden-chest at -50,3"})
+    fresh = r._fresh_takes("nauvis", [(300.0, 0.0, 11)])
+    check("dump tidy: takes and fetches are remembered by chest; only those inside a dump or mall count",
+          fresh == {"iron-gear-wheel": 7300, "assembling-machine-2": 20, "iron-plate": 300}, fresh)
+    found = _a.run(RoleTags().dumps(_DumpWorld({}, [dump, {"text": "serf:dumpster", "x": 1, "y": 1},
+                                                    {"text": "SERF:DUMP west", "x": -100, "y": 0}], {}),
+                                    (0, 0), "nauvis"))
+    check("dump tidy: RoleTags.dumps lists serf:dump tags (any case), nearest first; serf:dumpster isn't one",
+          [d["text"] for d in found] == ["SERF:DUMP west", "serf:dump"], found)
+
+
+
+def test_dump_planner_words():
+    """serf:dump tags (stage 14): the order text names each dump at its tag's [gps], says when it's inside a mall, and
+    says nothing with no dumps."""
+    from jev.roletags import dump_words
+    text = dump_words([{"x": 300.0, "y": 0.0, "text": "serf:dump spares here", "d": 300},
+                       {"x": -150.4, "y": 2.0, "text": "serf:dump", "d": 150}],
+                      [{"x": -140.0, "y": 0.0, "text": "serf:mall"}])
+    check("dump planner text: each dump at its tag's [gps], its name, and how to use it",
+          "[gps=300,0]" in text and "[gps=-150.4,2]" in text and '"spares here"' in text
+          and "put them in the dump" in text, text)
+    check("dump planner text: a dump inside a mall says so (an easy mall); one outside doesn't",
+          text.count("inside the mall at [gps=-140,0]") == 1
+          and "inside the mall" not in text.split("[gps=300,0]")[1].split("\n")[0], text)
+    check("dump planner text: no dumps, no text", dump_words([]) == "" and dump_words(None) == "")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

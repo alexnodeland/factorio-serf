@@ -96,6 +96,17 @@ mall that doesn't make the item is no reason to wait, and a mall that gave nothi
 again for that item for 5 minutes. Tags are read at most once a minute, and other `serf:` words mean nothing yet.
 With no `serf:mall` tag nothing changes. This needs no new mod.
 
+`serf:dump` marks a dump: the chests within 10 tiles of the tag (`serf:dumpster` isn't one). It's where a serf puts
+the spares it carries: when its pockets need emptying (a full pocket mid-job, emptying a chest, a hop to another
+planet storing everything first), the spares go to the dumps on its planet, nearest first, however far away. If every
+dump is full, they go where they always did (a chest near the serf, else a new one beside it) and the serf says in chat
+that the dump is full. A dump inside a mall is an easy mall: serfs put spares in its chests, and serfs needing items
+take them from there like any mall chest, so a mall gets stocked with everyone's leftovers. A mall's chests with no
+dump over them never take spares, and what a serf took from a mall or dump in the last 10 minutes isn't a spare, so it
+never puts back what it just fetched. Every order's text for the planner names the dumps, so `@serf put them in the
+dump` works. With no `serf:mall` or `serf:dump` tag nothing changes; with a mall and no dump, tidy no longer
+drops spares in the mall's chests. This needs no new mod.
+
 **Marked for removal:** things you mark with a deconstruction planner, it can find and pick up. `@serf clean up the
 items marked for removal, put them in the mall` works: its planner looks up where the marked things are (how many, in
 groups, with each one's position), picks up every marked thing in an area with what's inside, however many there are,
@@ -250,7 +261,9 @@ export FACTORIO_SERF_INSTALL=~/.local/share/Steam/steamapps/common/Factorio   # 
   need nothing on the map; most other checks build near spawn, and some need the crew-test stage, a save that isn't in this repo.
 - **The try-outs:** `mallfar`, `mallpart`, `mallplanner`, `mallwait` (malls, `serf:mall` tags) and `beltfar`,
   `beltnone` (grabbing off belts with `belt_search`) and `pickmarked` (picking up 42 furnaces marked for removal,
-  past the 40 one lookup lists, and none of the unmarked ones beside them) build their own fixture far from spawn and
+  past the 40 one lookup lists, and none of the unmarked ones beside them) and `dumptidy` (full pockets, a
+  chest beside the serf and a `serf:dump` 300 tiles off: the spares go to the dump, then to the chest once the dump is
+  full) build their own fixture far from spawn and
   run on a newstage map, with no model calls. `mallwait` waits out the real 3-minute mall wait, so it takes about 4
   minutes.
 - **The slots:** instance K is its own folder `server/instances/K` (git-ignored), game port 34200+K and RCON 27100+K on
