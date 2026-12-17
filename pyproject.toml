@@ -13,7 +13,9 @@ requires-python = ">=3.10"
 dependencies = ["claude-agent-sdk>=0.2.170"]
 
 [project.urls]
-Homepage = "https://github.com/stirby/factorio-serf"
+Homepage = "https://alexnodeland.github.io/factorio-serf/"
+Source = "https://github.com/alexnodeland/factorio-serf"
+Original = "https://github.com/stirby/factorio-serf"
 
 [project.scripts]
 serf = "jev.cli:serf"
