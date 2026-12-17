@@ -4088,6 +4088,162 @@ def test_planner_prefers_belts():
           len(hit) == 1, hit)
 
 
+class _ZoneGame:
+    """Answers the mod's zone op (40 marked things, 8 ghost positions per box at most), network, self."""
+    name = "serf"
+
+    def __init__(self, marked=(), ghosts=(), pos=(0.0, 0.0)):
+        self.marked, self.ghosts, self.pos, self.zones = list(marked), list(ghosts), pos, 0
+
+    async def me(self):
+        return {"position": list(self.pos)}
+
+    async def call(self, op, timeout=30, **kw):
+        if op == "self":
+            return {"position": list(self.pos)}
+        if op == "network":
+            return {"networks": [], "ghosts": len(self.ghosts), "marked_for_deconstruction": len(self.marked)}
+        if op == "zone":
+            self.zones += 1
+            x1, x2 = sorted((kw["x1"], kw["x2"]))
+            y1, y2 = sorted((kw["y1"], kw["y2"]))
+            inb = lambda p: x1 <= p[1] <= x2 and y1 <= p[2] <= y2  # noqa: E731
+            m, g = [t for t in self.marked if inb(t)], [t for t in self.ghosts if inb(t)]
+            by = {}
+            for t in g:
+                by[t[0]] = by.get(t[0], 0) + 1
+            return {"ghosts": len(g), "by_name": by,
+                    "ghost_at": [[t[1], t[2]] for t in g[:8]],
+                    "blockers": [{"name": t[0], "p": [t[1], t[2]]} for t in m[:40]]}
+        return {}
+
+
+def test_marked_tool():
+    """The planner tool `marked` says where things marked for removal are: every one past the 40 a zone lookup lists,
+    each once, in groups with how many, only marked things; around the serf with no spot. what=ghosts does the same
+    for ghosts, with their exact count."""
+    import asyncio
+    import re
+    from jev.actor import Actor, cluster_points, sweep_zone
+
+    def tool(g, args):
+        async def run():
+            a = Actor(g, None, Path(_tempfile.mkdtemp()), "serf", think=False)
+            return await a._thinker_tools()["marked"](args)
+        return asyncio.run(run())
+
+    def pts(text):
+        return re.findall(r"\[gps=(-?[\d.]+),(-?[\d.]+)\]", text)
+    block = [("stone-furnace", x + 0.5, y + 0.5) for x in range(10, 13) for y in range(20, 45)]  # 75: two lookups' worth
+    far = [("wooden-chest", 300.5, 300.5)]
+    g = _ZoneGame(block + far, pos=(0, 0))
+    out = tool(g, {"x": 11, "y": 32, "radius": 30})
+    listed = pts(out)  # the spot asked about, the group's centre, then each thing
+    want = {(f"{x:g}", f"{y:g}") for _, x, y in block}
+    check("marked tool: 75 marked things past the 40 one lookup lists, each listed once, in one group",
+          out.startswith("75 marked for removal") and len(listed) == 2 + 75 and want <= set(listed)
+          and "1 group " in out and "wooden-chest" not in out and ("300.5", "300.5") not in listed, out[:400])
+    check("marked tool: says how many the planet has when more are further out", "76 on this planet" in out, out[:300])
+    out = tool(_ZoneGame(block, pos=(15, 25)), {})
+    check("marked tool: with no spot it looks around the serf", "of you at [gps=15,25]" in out
+          and out.startswith("75 marked"), out[:200])
+    out = tool(_ZoneGame(block), {"x": -200, "y": -200, "radius": 20})
+    check("marked tool: nothing there says so", out.startswith("nothing marked for removal"), out[:200])
+    gh = [("assembling-machine-1", 40.5 + i % 5, 40.5 + i // 5) for i in range(20)]
+    out = tool(_ZoneGame(block, gh), {"x": 40, "y": 40, "radius": 20, "what": "ghosts"})
+    check("marked tool: what=ghosts finds every ghost by position (past the 8 one lookup lists), and no marked thing",
+          out.startswith("20 ghosts") and len(pts(out)) == 2 + 20
+          and {(f"{x:g}", f"{y:g}") for _, x, y in gh} <= set(pts(out)) and "stone-furnace" not in out, out[:400])
+
+    # a lookup budget that runs out says "at least", never a wrong exact count
+    many = [("stone-furnace", x + 0.5, y + 0.5) for x in range(0, 30) for y in range(0, 30)]  # 900 in one block
+    sw = asyncio.run(sweep_zone(_ZoneGame(many).call, (-5, -5, 35, 35), "removal", max_calls=5))
+    check("marked sweep: out of lookups, the total is unknown and the boxes left are named",
+          sw["total"] is None and sw["full"] and sw["calls"] == 5, (sw["total"], sw["calls"], len(sw["full"])))
+    groups = cluster_points([("a", 0.5, 0.5), ("a", 5.5, 0.5), ("b", 100.5, 100.5)])
+    check("marked groups: near things share a group, far ones get their own, biggest first",
+          [c["n"] for c in groups] == [2, 1] and groups[0]["at"] == (3.0, 0.5), groups)
+
+
+class _PickGame(_ZoneGame):
+    """_ZoneGame plus the mod's positional mine (by name, refused for a building a player built unless force_pickup)
+    and a pocket. `unmarked` are things nobody marked; `refuse` names marked things the game won't let go of."""
+
+    def __init__(self, marked=(), unmarked=(), contents=None, refuse=(), room=10_000, pos=(0.0, 0.0)):
+        super().__init__(marked, pos=pos)
+        self.unmarked, self.contents, self.refuse, self.room = list(unmarked), dict(contents or {}), set(refuse), room
+        self.inv, self.mines = {}, []
+
+    async def me(self):
+        return {"position": list(self.pos), "inventory": dict(self.inv)}
+
+    async def run(self, a, timeout=None, **_):
+        if a.get("op") != "mine":
+            return {"ok": True, "msg": "ok"}
+        self.mines.append(dict(a))
+        at = lambda t: abs(t[1] - a["x"]) <= 0.8 and abs(t[2] - a["y"]) <= 0.8 and t[0] == a.get("name")  # noqa: E731
+        hit = [t for t in self.marked if at(t)] or [t for t in self.unmarked if at(t)]
+        if not hit:
+            return {"ok": False, "msg": f"nothing minable at {a['x']},{a['y']}"}
+        t = hit[0]
+        if not a.get("force_pickup"):
+            return {"ok": False, "msg": f"{t[0]} was built by martin; only pick it up if a human asked you to"}
+        if t[0] in self.refuse:
+            return {"ok": False, "msg": f"can't mine {t[0]}"}
+        if sum(self.inv.values()) >= self.room:
+            return {"ok": False, "msg": "inventory full"}
+        (self.marked if t in self.marked else self.unmarked).remove(t)
+        self.pos = (t[1], t[2])
+        for k, n in {t[0]: 1, **self.contents.get(t[0], {})}.items():
+            self.inv[k] = self.inv.get(k, 0) + n
+        return {"ok": True, "msg": f"mined 1 {t[0]}"}
+
+
+def test_pick_marked_step():
+    """The plan step pick_marked takes every marked thing in the area (past the 40 one zone lookup lists), contents
+    included, never an unmarked neighbour or a marked thing outside; with nothing marked it takes nothing and says
+    so; a thing the game won't give up is reported, and a full pocket stops it and says what to do."""
+    import asyncio
+    from jev.lint import lint
+    from jev.library import OPS
+    from jev.steps import Runner, describe
+    from jev.world import World
+
+    block = [("stone-furnace", x + 0.5, y + 0.5) for x in range(10, 13) for y in range(20, 45)]  # 75 marked
+    mine = [("stone-furnace", 14.5, y + 0.5) for y in range(28, 34)]  # 6 unmarked beside them
+    far = [("wooden-chest", 200.5, 200.5)]
+    g = _PickGame(block + far, mine, contents={"stone-furnace": {"iron-plate": 5}})
+    r = asyncio.run(Runner(g).run({"do": "pick_marked", "x": 11, "y": 32, "radius": 20}))
+    check("pick_marked: all 75 marked furnaces picked up with what they held, past the 40 one lookup lists",
+          r.get("ok") and r.get("picked") == 75 and g.inv == {"stone-furnace": 75, "iron-plate": 375}
+          and "75 things marked" in r["msg"] and "375 iron-plate" in r["msg"], (r, g.inv))
+    check("pick_marked: the unmarked furnaces beside them and the marked chest far off stay",
+          len(g.unmarked) == 6 and g.marked == far, (len(g.unmarked), g.marked))
+    check("pick_marked: every pick-up is by position and name, with force_pickup (marking it is the go-ahead)",
+          all(m.get("name") and m.get("force_pickup") for m in g.mines) and len(g.mines) == 75, len(g.mines))
+
+    g = _PickGame(block, mine)
+    r = asyncio.run(Runner(g).run({"do": "pick_marked", "x": -100, "y": -100, "radius": 10}))
+    check("pick_marked: nothing marked there takes nothing and says so", "nothing marked" in r.get("msg", "")
+          and not g.mines and len(g.marked) == 75, r)
+
+    g = _PickGame([("stone-furnace", 0.5, 0.5), ("cliff", 3.5, 3.5)], refuse={"cliff"})
+    r = asyncio.run(Runner(g).run({"do": "pick_marked", "x": 0, "y": 0}))
+    check("pick_marked: a marked thing the game won't give up is reported once, the rest is taken",
+          not r.get("ok") and r.get("picked") == 1 and "1 failed: cliff" in r["msg"]
+          and sum(1 for m in g.mines if m["name"] == "cliff") == 1, r)
+
+    g = _PickGame(block, room=10)
+    r = asyncio.run(Runner(g).run({"do": "pick_marked", "x": 11, "y": 32, "radius": 20}))
+    check("pick_marked: a full pocket stops it, says how many it took and to put things away",
+          not r.get("ok") and r.get("picked") == 10 and "put things away" in r["msg"] and len(g.mines) == 11, r)
+
+    check("pick_marked: described, known to the lesson filter, and lint wants its x and y",
+          "marked for removal" in describe({"do": "pick_marked", "x": 1, "y": 2}) and "pick_marked" in OPS
+          and not lint([{"do": "pick_marked", "x": 1, "y": 2, "radius": 30}], World({"ents": []}))
+          and any("malformed" in p for p in lint([{"do": "pick_marked"}], World({"ents": []}))))
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

@@ -89,6 +89,13 @@ chat what it's waiting for. Only then does it mine (or report the item short), a
 on again for that item for 5 minutes. Tags are read at most once a minute, and other `serf:` words mean nothing yet.
 With no `serf:mall` tag nothing changes. This needs no new mod.
 
+**Marked for removal:** things you mark with a deconstruction planner, it can find and pick up. `@serf clean up the
+items marked for removal, put them in the mall` works: its planner looks up where the marked things are (how many,
+in groups, with each one's position), picks up every marked thing in an area with what's inside, however many there
+are, and never anything that isn't marked, then puts the items where you said. The same lookup finds ghosts
+(planned buildings). With no place named it searches a few hundred tiles around the serf, not the whole planet. This
+needs no new mod.
+
 It also answers game questions from this game's own recipes and the Factorio wiki: `@serf how do I make plastic?`,
 `@serf what's on vulcanus?`. With mod 0.4.1 the answer opens in a window you can scroll and copy from (older mods: a
 few chat lines only you see). Ctrl+Shift+J shows what it's doing and what's queued.
@@ -235,10 +242,12 @@ export FACTORIO_SERF_INSTALL=~/.local/share/Steam/steamapps/common/Factorio   # 
 - **newstage:** writes a new map to the path you give it, so no save of yours is needed or touched. `queue` and `abort`
   need nothing on the map; most other checks build near spawn, and some need the crew-test stage (Alex's server only).
 - **The try-outs:** `mallfar`, `mallpart`, `mallplanner`, `mallwait` (malls, `serf:mall` tags) and `beltfar`,
-  `beltnone` (grabbing off belts with `belt_search`) build their own fixture far from spawn and run on a newstage map,
-  with no model calls. `mallwait` waits out the real 3-minute mall wait, so it takes about 4 minutes.
+  `beltnone` (grabbing off belts with `belt_search`) and `pickmarked` (picking up 42 furnaces marked for removal,
+  past the 40 one lookup lists, and none of the unmarked ones beside them) build their own fixture far from spawn and
+  run on a newstage map, with no model calls. `mallwait` waits out the real 3-minute mall wait, so it takes about 4
+  minutes.
 - **The slots:** instance K is its own folder `server/instances/K` (git-ignored), game port 34200+K and RCON 27100+K on
-  127.0.0.1, with a random password. Use slots 60-99, at most two at a time (61 and 62 on a desktop), and never two
+  127.0.0.1, with a random password. Use slots 60-69 (`live_checks.py` takes no other), at most two at a time (61 and 62 on a desktop), and never two
   runs on one slot: starting a slot stops whatever server holds it.
 - **Never point them at:** your own Factorio data folder (`~/.factorio`, or `~/snap/steam/common/.factorio` for snap
   Steam: your saves, mods and config; `instance.py` refuses an install or a stage save there), a running game of yours, a shared server

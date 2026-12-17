@@ -5,6 +5,7 @@ A step is a dict {"do": <op>, ...}. Ops:
   rotate x y direction | place name x y [direction] [recipe] [pickup|drop] | set_recipe x y recipe
   connect item from to [end_direction] | ghosts entities=[{name,x,y,direction,recipe}] | stamp string x y [direction]
   build_ghosts [x y radius] | fetch item count | craft recipe count | mine name count | mine_at x y
+  pick_marked x y [radius]
   insert x y item [count] | take x y [item] [count] | empty_chest x y | refuel x y [fuel] | power x y [from]
   research tech | wait seconds | say text | move x y
 Each returns {"ok": bool, "msg": str, ...}. The runner never decides what to do about a failure: the actor does.
@@ -237,6 +238,8 @@ def describe(step: dict) -> str:
         return f"hop to {step.get('planet')}"
     if d == "request":
         return "have robots bring " + ", ".join(f"{n} {k}" for k, n in (step.get("items") or {}).items())
+    if d == "pick_marked":
+        return f"pick up what's marked for removal within {step.get('radius') or 16} tiles of {step.get('x')},{step.get('y')}"
     if d == "sweep":
         return f"mark rocks and trees {step.get('x1')},{step.get('y1')} to {step.get('x2')},{step.get('y2')} for bots"
     if d == "tag":
@@ -1776,6 +1779,89 @@ class Runner:
         if failed:
             msg += f"; {len(failed)} failed: " + "; ".join(failed[:3])
         return {"ok": not failed, "msg": msg}
+
+    async def _do_pick_marked(self, s):
+        """Pick up every thing a player marked for removal (a deconstruction planner) within `radius` (default 16,
+        max 256) of x,y, contents included, and nothing that isn't marked (#899). Where they are comes from the mod's
+        read-only `zone` op, which lists 40 marked things per call: the box is split and asked again until all are
+        listed, and looked at again after each round of pick-ups until none are left (or only ones that failed).
+        A player marking a thing is the go-ahead to take it, so each pick-up passes force_pickup; each one is by
+        position and name, so a neighbour that isn't marked is never taken in its place."""
+        from .actor import sweep_zone
+        from .world import items_words
+        p = _xy(s)
+        if p is None:
+            return {"ok": False, "msg": "pick_marked needs x and y (the marked tool says where marked things are)"}
+        rad = max(1.0, min(float(s.get("radius") or 16), 256.0))
+        box = (p[0] - rad, p[1] - rad, p[0] + rad, p[1] + rad)
+        where = f"within {rad:g} tiles of {p[0]:g},{p[1]:g}"
+
+        async def zone(op, **kw):
+            return await self.g.call(op, agent=self.g.name, timeout=30, **kw)
+
+        inv0 = dict(await self.refresh_inventory())
+        me = await self.g.me()
+        pos = tuple(me.get("position") or p)
+        taken: dict[str, int] = {}
+        skipped: dict[str, int] = {}  # marked things that aren't buildings to pick up (tile proxies, ghosts)
+        failed: list[str] = []
+        tried: set = set()  # (name, x, y) already tried: a failure isn't tried again in a later round
+        stop = None
+        for _ in range(12):
+            sweep = await sweep_zone(zone, box, "removal")
+            todo = []
+            for name, x, y in sweep["found"]:
+                k = (name, round(x, 1), round(y, 1))
+                if k in tried:
+                    continue
+                tried.add(k)
+                if not name or name.endswith(("-proxy", "-ghost")):
+                    skipped[str(name)] = skipped.get(str(name), 0) + 1
+                    continue
+                todo.append((name, x, y))
+            if not todo:
+                break
+            while todo:  # nearest first, from where the serf stands now
+                i = min(range(len(todo)), key=lambda j: (todo[j][1] - pos[0]) ** 2 + (todo[j][2] - pos[1]) ** 2)
+                name, x, y = todo.pop(i)
+                r = await self._act({"op": "mine", "x": x, "y": y, "name": name, "force_pickup": True}, timeout=60)
+                msg = str(r.get("msg") or "")
+                if r.get("cancelled"):
+                    stop = r
+                    break
+                if r.get("ok"):
+                    taken[name] = taken.get(name, 0) + 1
+                    pos = (x, y)
+                elif "nothing minable" in msg:
+                    pass  # already gone (a robot or a player took it)
+                elif "inventory full" in msg or "inventory is full" in msg:
+                    stop = {"ok": False, "msg": msg, "inventory_full": True}
+                    failed.append(f"{name} at {x:g},{y:g}: {msg[:90]}")
+                    break
+                else:
+                    failed.append(f"{name} at {x:g},{y:g}: {msg[:90]}")
+            if stop:
+                break
+        n = sum(taken.values())
+        if stop and stop.get("cancelled"):
+            return {**stop, "msg": f"cancelled after picking up {n} marked things {where}"}
+        if not n and not failed:
+            extra = f" ({items_words(skipped)} marked there aren't things to pick up)" if skipped else ""
+            return {"ok": True, "msg": f"nothing marked for removal {where}: took nothing{extra}. The marked tool says "
+                                       "where marked things are", "picked": 0}
+        inv1 = await self.refresh_inventory()
+        came = {k: inv1.get(k, 0) - inv0.get(k, 0) - taken.get(k, 0) for k in inv1}
+        came = {k: v for k, v in came.items() if v > 0}
+        msg = f"picked up {n} things marked for removal {where}: {items_words(taken)}"
+        if came:
+            msg += f"; what they held came along: {items_words(came)}"
+        if skipped:
+            msg += f"; left {items_words(skipped)} (not things to pick up)"
+        if failed:
+            msg += f"; {len(failed)} failed: " + "; ".join(failed[:3])
+        if stop and stop.get("inventory_full"):
+            msg += ". The pocket is full: put things away (e.g. in the mall) and run pick_marked again for the rest"
+        return {"ok": not failed, "msg": msg, "picked": n, "taken": taken}
 
     async def _do_purge(self, s):
         """Take every `item` off the belts around x,y (junk a wrong recipe put on a belt); the belts stay."""

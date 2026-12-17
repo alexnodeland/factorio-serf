@@ -211,6 +211,133 @@ def short_model(model: str) -> str:
     return next((k for k, v in MODELS.items() if v == model), model)
 
 
+# ------------------------------------------------------------------ marked things and ghosts (stage 12)
+# The mod's `zone` op lists at most 40 things marked for removal ("blockers") and 8 ghost positions per box.
+ZONE_CAPS = {"removal": 40, "ghosts": 8}
+MARKED_WHAT = {"removal": "marked for removal", "ghosts": "ghosts (planned buildings)"}
+
+
+async def sweep_zone(call, box, what: str = "removal", max_calls: int = 48, min_side: float = 1.0) -> dict:
+    """Every thing marked for removal (what="removal") or ghost (what="ghosts") in box (x1, y1, x2, y2), found with
+    the mod's read-only `zone` op. One call lists 40 marked things (8 ghost positions) at most, so a box that fills
+    it is split in four and each quarter asked again, up to max_calls calls in all. call(op, **kw) is the game's call.
+    Returns {"found": [(name, x, y)] (name None for ghosts), "total": the exact count, or None when part of the box
+    still holds more than one call lists (calls ran out), "names": {name: n}, "full": those boxes, "calls": n}."""
+    from collections import deque
+    cap = ZONE_CAPS[what]
+    x1, x2 = sorted((float(box[0]), float(box[2])))
+    y1, y2 = sorted((float(box[1]), float(box[3])))
+    queue, seen, found, full, calls = deque([(x1, y1, x2, y2)]), set(), [], [], 0
+    total, names = None, Counter()
+    while queue and calls < max_calls:
+        b = queue.popleft()
+        r = await call("zone", x1=b[0], y1=b[1], x2=b[2], y2=b[3]) or {}
+        calls += 1
+        if what == "ghosts":
+            pts = [(None, float(p[0]), float(p[1])) for p in r.get("ghost_at") or []]
+            over = int(r.get("ghosts") or 0) > len(pts)
+            if calls == 1:  # the first box is the whole area: its count and names are exact
+                total, names = int(r.get("ghosts") or 0), Counter(r.get("by_name") or {})
+        else:
+            pts = [(e.get("name"), float(e["p"][0]), float(e["p"][1])) for e in r.get("blockers") or []
+                   if isinstance(e, dict) and e.get("p")]
+            over = len(pts) >= cap
+        for p in pts:
+            k = (p[0], round(p[1], 1), round(p[2], 1))  # a thing on a split line shows up in both halves
+            if k not in seen:
+                seen.add(k)
+                found.append(p)
+        if not over:
+            continue
+        if b[2] - b[0] < min_side * 2 and b[3] - b[1] < min_side * 2:
+            full.append(b)
+            continue
+        mx, my = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        queue.extend([(b[0], b[1], mx, my), (mx, b[1], b[2], my), (b[0], my, mx, b[3]), (mx, my, b[2], b[3])])
+    full += list(queue)
+    if what == "removal":
+        names = Counter(p[0] for p in found)
+        total = None if full else len(found)
+    return {"found": found, "total": total, "names": dict(names), "full": full, "calls": calls}
+
+
+def cluster_points(found: list, gap: float = 16.0) -> list[dict]:
+    """Groups of things: two within `gap` tiles of each other (on both axes) share a group. Each group: its centre,
+    count, names, extent and positions, biggest first."""
+    parent = list(range(len(found)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    cells: dict = {}
+    for i, (_, x, y) in enumerate(found):
+        cells.setdefault((math.floor(x / gap), math.floor(y / gap)), []).append(i)
+    for (cx, cy), members in cells.items():
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for j in cells.get((cx + dx, cy + dy), ()):
+                    for i in members:
+                        if i < j and abs(found[i][1] - found[j][1]) <= gap and abs(found[i][2] - found[j][2]) <= gap:
+                            ri, rj = root(i), root(j)
+                            if ri != rj:
+                                parent[rj] = ri
+    groups: dict = {}
+    for i in range(len(found)):
+        groups.setdefault(root(i), []).append(found[i])
+    out = []
+    for g in groups.values():
+        xs, ys = [p[1] for p in g], [p[2] for p in g]
+        out.append({"n": len(g), "at": (round(sum(xs) / len(g) * 2) / 2, round(sum(ys) / len(g) * 2) / 2),
+                    "names": dict(Counter(p[0] for p in g if p[0])), "box": (min(xs), min(ys), max(xs), max(ys)),
+                    "points": sorted((p[1], p[2]) for p in g)})
+    out.sort(key=lambda c: -c["n"])
+    return out
+
+
+def marked_words(sweep: dict, what: str, center, radius: float, around_serf: bool, planet: int | None = None,
+                 max_points: int = 120) -> str:
+    """The planner tool `marked`'s answer: how many, in which groups, and where each one is."""
+    label = MARKED_WHAT[what]
+    where = f"within {radius:g} tiles of " + ("you at " if around_serf else "") + f"[gps={fmt_xy(center)}]"
+    total, found = sweep["total"], sweep["found"]
+    planet_words = ""
+    if planet is not None:
+        planet_words = f" ({planet} on this planet in all" + (
+            "; the rest are further out: ask again with x,y there or a bigger radius)"
+            if total is not None and planet > total else ")")
+    if not found:
+        return f"nothing {label} {where}{planet_words}"
+    count = str(total) if total is not None else f"at least {len(found)}"
+    head = f"{count} {label} {where}" + planet_words
+    if sweep["names"]:
+        head += ": " + ", ".join(f"{n} {k}" for k, n in sorted(sweep["names"].items(), key=lambda kv: -kv[1]))
+    groups = cluster_points(found)
+    lines = [head, f"{len(groups)} group{'s' if len(groups) != 1 else ''} (biggest first):"]
+    left = max_points
+    for g in groups:
+        b = g["box"]
+        line = f"- {g['n']} around [gps={fmt_xy(g['at'])}]"
+        if g["names"]:
+            line += " (" + ", ".join(f"{n} {k}" for k, n in sorted(g["names"].items(), key=lambda kv: -kv[1])) + ")"
+        if g["n"] > 1:
+            line += f", from {fmt_xy(b[:2])} to {fmt_xy(b[2:])}"
+        shown = g["points"][:max(0, left)]
+        left -= len(shown)
+        if shown:
+            line += ": " + " ".join(f"[gps={fmt_xy(p)}]" for p in shown)
+            if len(shown) < g["n"]:
+                line += f" (+{g['n'] - len(shown)} more)"
+        lines.append(line)
+    if total is None:
+        lines.append("part of the area holds more than one lookup lists, so there may be more: ask again with a "
+                     "smaller radius around a group")
+    if what == "ghosts" and total is not None and total > len(found):
+        lines.append(f"positions of {len(found)} of the {total} are listed")
+    return "\n".join(lines)
+
+
 class Actor(FastPaths):
     def __init__(self, game: Game, jev: QuickReader, workdir: Path, name: str = "serf", think: bool = True,
                  thinker_effort: str | None = None):
@@ -1792,9 +1919,42 @@ class Actor(FastPaths):
             except Exception as e:  # noqa: BLE001  (a mod before 0.3.4 has no tags op)
                 return f"map tags aren't readable yet ({e}); ask the player what the place is for"
 
+        async def marked(a):
+            # where things marked for removal (or ghosts) are: the mod's zone op box by box (app-only, so with no
+            # spot it searches around the serf, not the whole planet; #899: a count alone left the serf asking)
+            what = "ghosts" if str(a.get("what") or "removal").lower().startswith("ghost") else "removal"
+            try:
+                if a.get("x") is not None and a.get("y") is not None:
+                    center, around = (float(a["x"]), float(a["y"])), False
+                    radius = float(a.get("radius") or 64)
+                else:
+                    pos = (await self.g.me()).get("position") or [0, 0]
+                    center, around = (float(pos[0]), float(pos[1])), True
+                    radius = float(a.get("radius") or 256)
+            except (TypeError, ValueError):
+                return "marked needs numbers for x, y and radius"
+            radius = max(4.0, min(radius, 512.0))
+            box = (center[0] - radius, center[1] - radius, center[0] + radius, center[1] + radius)
+
+            async def zone(op, **kw):
+                return await self.g.call(op, agent=self.name, timeout=30, **kw)
+            try:
+                sweep = await sweep_zone(zone, box, what)
+            except Exception as e:  # noqa: BLE001
+                return f"couldn't look for {MARKED_WHAT[what]}: {e}"
+            planet = None
+            try:  # the planet's whole count (the network op has it), so the planner knows if more are further out
+                net = await self.g.call("network", agent=self.name)
+                n = net.get("ghosts" if what == "ghosts" else "marked_for_deconstruction")
+                planet = int(n) if n is not None else None
+            except Exception:  # noqa: BLE001
+                pass
+            return marked_words(sweep, what, center, radius, around, planet)
+
         return {"area": area, "find": find, "recipe": recipe, "free_space": free_space, "me": me, "say": say,
                 "techs": techs, "production": production, "diagnose": diagnose, "start_project": start_project,
-                "rates": rates, "audit": audit, "pipes": pipes, "map_tags": map_tags, "network": network}
+                "rates": rates, "audit": audit, "pipes": pipes, "map_tags": map_tags, "network": network,
+                "marked": marked}
 
     async def _bus_steps_as_ghosts(self, steps: list[dict]) -> list[dict]:
         """For the plan checker: bus, tap and bus_in steps as the entities they lay (worked out from the buses in

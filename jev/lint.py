@@ -224,6 +224,8 @@ def lint(steps: list[dict], w: World, available: set[str] | None = None, recipes
                         src="block")
             elif d == "mine_at":
                 removed.add((math.floor(float(s["x"])), math.floor(float(s["y"]))))
+            elif d == "pick_marked":  # which things are marked is only known in game: just the arguments here
+                float(s["x"]), float(s["y"]), float(s.get("radius") or 16)
             elif d == "merge_lanes" and isinstance(s.get("at"), (list, tuple)) and s.get("direction") in DIRS:
                 # the merged belt: its first tile, and straight on to `to` when that lies ahead on the same line
                 ax, ay = math.floor(float(s["at"][0])) + 0.5, math.floor(float(s["at"][1])) + 0.5
