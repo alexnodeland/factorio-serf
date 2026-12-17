@@ -318,9 +318,11 @@ class Game:
             log.warning("say failed: %r", e)
 
     async def status(self, **kw) -> None:
+        """The line over the serf's head: cosmetic, so a game that doesn't answer (closed, restarting) is no error
+        (12-17: a refused UDP call here, right after an order failed, ended the loop that runs orders)."""
         try:
             await self.call("status", agent=self.name, **kw)
-        except GameError:
+        except (GameError, RconError, asyncio.TimeoutError):
             pass
 
     # ------------------------------------------------------------------ reading

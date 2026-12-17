@@ -4751,6 +4751,86 @@ def test_dump_follow_up():
     check("dump follow-up: a full pocket mid-step tidies with the mid-step reach",
           seen and seen[0].get("reach") == MIDJOB_DUMP_REACH, seen)
 
+
+def test_work_loop_survives_game_errors():
+    """12-17: the game stopped answering (closed or restarting) while an order ran; the order failed, then the status
+    call after it was refused too, and that ended the loop that runs orders. Chat went on, so every later order (and
+    every "where's my car") was queued and never ran. The loop must outlive anything one order throws, and the
+    status line is cosmetic."""
+    import asyncio as _a
+    from jev.actor import Actor, Order
+    from jev.game import Game
+    from jev.rcon import RconError
+
+    class Refused:
+        name, surface, away, you = "serf", "nauvis", False, None
+
+        def __init__(self):
+            self.refuse = False
+
+        async def me(self):
+            return {"position": [0.0, 0.0], "inventory": {}, "surface": "nauvis", "free_slots": 80}
+
+        async def status(self, **kw):
+            if self.refuse:
+                raise RconError("UDP error: ConnectionRefusedError(61, 'Connection refused')")
+
+        async def say(self, text):
+            pass
+
+        async def call(self, op, **kw):
+            if self.refuse:
+                raise RconError("UDP error: ConnectionRefusedError(61, 'Connection refused')")
+            return {}
+
+        async def cancel(self, reason="", job=None):
+            pass
+
+    async def go():
+        g = Refused()
+        a = Actor(g, None, Path(_tempfile.mkdtemp()), "serf", think=False)
+        ran = []
+
+        async def do(o):
+            ran.append(o.id)
+            if o.id == 1:
+                g.refuse = True  # the game goes away mid-order
+                raise RconError("UDP error: ConnectionRefusedError(61, 'Connection refused')")
+            return True
+        a._do_order = do
+        loop = _a.create_task(a._work_loop())
+        a.orders.append(Order(1, "build me a car", "alex", "deliver", []))
+        a.wake.set()
+        for _ in range(50):
+            await _a.sleep(0.05)
+            if a.orders[0].status == "failed":
+                break
+        await _a.sleep(1.2)
+        g.refuse = False  # the game is back
+        a.orders.append(Order(2, "build me a car", "alex", "deliver", []))
+        a.wake.set()
+        for _ in range(50):
+            await _a.sleep(0.05)
+            if a.orders[1].status == "done":
+                break
+        alive = not loop.done()
+        loop.cancel()
+        return ran, [o.status for o in a.orders], alive
+    ran, statuses, alive = _a.run(go())
+    check("work loop: an order that fails because the game went away, and a refused status call after it, leave the "
+          "loop running; the next order runs", ran == [1, 2] and statuses == ["failed", "done"] and alive,
+          (ran, statuses, alive))
+
+    class RefusingCrew:
+        async def call(self, op, timeout=30, **kw):
+            raise RconError("UDP error: ConnectionRefusedError(61, 'Connection refused')")
+    try:
+        _a.run(Game(RefusingCrew(), "serf").status(text=""))
+        quiet = True
+    except Exception:  # noqa: BLE001
+        quiet = False
+    check("work loop: the status line over the serf ignores a game that doesn't answer", quiet)
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

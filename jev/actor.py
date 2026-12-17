@@ -1486,68 +1486,80 @@ class Actor(FastPaths):
                 self.wake.clear()
                 await self.wake.wait()
                 continue
-            self.current = o
-            o.status = "working"
-            self._set_busy(True)
-            t0 = time.time()
             try:
-                await self.runner.tidy()  # full pockets quietly break mining, taking and crafting
-            except Exception as e:  # noqa: BLE001
-                self.log({"kind": "error", "where": "tidy", "error": repr(e)})
-            if o.speaker not in (self.name, "project", "planner"):
-                # following a player is a standing job: a new order comes first (live test: the next order's walk
-                # waited behind it, and the serf stood still)
+                self.current = o
+                o.status = "working"
+                self._set_busy(True)
+                t0 = time.time()
                 try:
-                    ls = (await self.g.call("list")).get("agents") or []  # {"agents": [...]}
-                    me = next((x for x in ls if x.get("name") == self.name), {})
-                    if (me.get("job") or {}).get("op") == "follow":
-                        await self.g.cancel("a new order comes before following")
+                    await self.runner.tidy()  # full pockets quietly break mining, taking and crafting
                 except Exception as e:  # noqa: BLE001
-                    self.log({"kind": "error", "where": "follow cancel", "error": repr(e)})
-            pre = await self._mine_near(o)  # what the character had already built there
-            self.runner.abort = lambda o=o: o.status == "cancelled"
-            try:
-                ok = await self._do_order(o)
-                if o.status != "cancelled":
-                    o.status = "done" if ok else "failed"
+                    self.log({"kind": "error", "where": "tidy", "error": repr(e)})
+                if o.speaker not in (self.name, "project", "planner"):
+                    # following a player is a standing job: a new order comes first (live test: the next order's walk
+                    # waited behind it, and the serf stood still)
+                    try:
+                        ls = (await self.g.call("list")).get("agents") or []  # {"agents": [...]}
+                        me = next((x for x in ls if x.get("name") == self.name), {})
+                        if (me.get("job") or {}).get("op") == "follow":
+                            await self.g.cancel("a new order comes before following")
+                    except Exception as e:  # noqa: BLE001
+                        self.log({"kind": "error", "where": "follow cancel", "error": repr(e)})
+                pre = await self._mine_near(o)  # what the character had already built there
+                self.runner.abort = lambda o=o: o.status == "cancelled"
+                try:
+                    ok = await self._do_order(o)
+                    if o.status != "cancelled":
+                        o.status = "done" if ok else "failed"
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    if isinstance(e, RconError):  # the game didn't answer, asked twice: a reason, not a traceback
+                        log.warning("order #%s failed: %s", o.id, e)
+                    else:
+                        log.exception("order failed")
+                    self.log({"kind": "error", "where": "order", "error": repr(e)})
+                    o.status = "failed"
+                    o.fail_reason = o.fail_reason or crash_reason(e)
+                    if not (o.asked_by and o.via in ("serf", "remote")):  # (a serf that asked hears it from its notice)
+                        try:  # 12-16: a request failed with no reason given, and the serf could only say "no reason"
+                            await self.say(f"couldn't finish #{o.id}: {o.fail_reason}")
+                        except Exception:  # noqa: BLE001
+                            pass
+                finally:
+                    self.runner.abort = None
+                self.log({"kind": "order_end", "order": o.id, "status": o.status, "secs": round(time.time() - t0, 1),
+                          "plans": o.plans})
+                await self._requests_ended([o])
+                if self.on_order_end:
+                    try:
+                        await self.on_order_end(o, time.time() - t0)
+                    except Exception as e:  # noqa: BLE001
+                        self.log({"kind": "error", "where": "on_order_end", "error": repr(e)})
+                if o.status == "done" and pre is not None:  # exactly what this order built, for "two more like it"
+                    post = await self._mine_near(o, full=True)
+                    o.built = [e for u, e in (post or {}).items() if u not in pre]
+                if (o.status == "done" and o.focus and o.speaker != self.name
+                        and (o.plans > 0 or o.quick or o.playbook == "fix")):
+                    self._add_watch(o)
+                if self.thinker and (o.plans >= 2 or (o.status == "failed" and o.plans >= 1)):
+                    went = " | ".join(h[:300] for h in o.history[-3:])
+                    self.thinker.ask(Request("lesson", f"Order {o.id} (\"{o.text}\") took {o.plans} plans and ended "
+                                             f"{o.status}. What went wrong: {went}\nWrite ONE general rule (no "
+                                             "coordinates, max 2 sentences) that would have made your first plan "
+                                             "work, with save_lesson. Then end your turn. Don't submit a plan.", None))
+                await self.g.status(text="")
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
-                if isinstance(e, RconError):  # the game didn't answer, asked twice: a reason, not a traceback
-                    log.warning("order #%s failed: %s", o.id, e)
-                else:
-                    log.exception("order failed")
-                self.log({"kind": "error", "where": "order", "error": repr(e)})
-                o.status = "failed"
-                o.fail_reason = o.fail_reason or crash_reason(e)
-                if not (o.asked_by and o.via in ("serf", "remote")):  # (a serf that asked hears it from its notice)
-                    try:  # 12-16: a request failed with no reason given, and the serf could only say "no reason"
-                        await self.say(f"couldn't finish #{o.id}: {o.fail_reason}")
-                    except Exception:  # noqa: BLE001
-                        pass
-            finally:
-                self.runner.abort = None
-            self.log({"kind": "order_end", "order": o.id, "status": o.status, "secs": round(time.time() - t0, 1),
-                      "plans": o.plans})
-            await self._requests_ended([o])
-            if self.on_order_end:
-                try:
-                    await self.on_order_end(o, time.time() - t0)
-                except Exception as e:  # noqa: BLE001
-                    self.log({"kind": "error", "where": "on_order_end", "error": repr(e)})
-            if o.status == "done" and pre is not None:  # exactly what this order built, for "two more like it"
-                post = await self._mine_near(o, full=True)
-                o.built = [e for u, e in (post or {}).items() if u not in pre]
-            if (o.status == "done" and o.focus and o.speaker != self.name
-                    and (o.plans > 0 or o.quick or o.playbook == "fix")):
-                self._add_watch(o)
-            if self.thinker and (o.plans >= 2 or (o.status == "failed" and o.plans >= 1)):
-                self.thinker.ask(Request("lesson", f"Order {o.id} (\"{o.text}\") took {o.plans} plans and ended "
-                                         f"{o.status}. What went wrong: " + " | ".join(h[:300] for h in o.history[-3:]) +
-                                         "\nWrite ONE general rule (no coordinates, max 2 sentences) that would have "
-                                         "made your first plan work, with save_lesson. Then end your turn. Don't submit "
-                                         "a plan.", None))
-            await self.g.status(text="")
+                # The loop that runs orders outlives anything one order throws (12-17: a refused status call after
+                # an order failed ended this loop; chat went on, and every later order sat queued forever).
+                log.exception("work loop: order #%s", o.id)
+                self.log({"kind": "error", "where": "work_loop", "order": o.id, "error": repr(e)})
+                if o.status in ("new", "working", "thinking"):
+                    o.status = "failed"
+                    o.fail_reason = o.fail_reason or crash_reason(e)
+                await asyncio.sleep(1)
 
     async def _do_order(self, o: Order) -> bool:
         self.log({"kind": "order", "order": o.id, "text": o.text, "playbook": o.playbook, "points": o.points})
