@@ -24,6 +24,7 @@ from typing import Awaitable, Callable
 
 from . import craft, decide, profiles, quickbuild
 from .project import OBVIOUS, Project
+from .rcon import RconError
 from .fastpaths import FastPaths
 from .game import Game
 from .lint import lint, plan_points
@@ -36,6 +37,13 @@ from .world import CHESTS, World, fmt_xy, items_words
 log = logging.getLogger("jev.actor")
 
 GPS = re.compile(r"\[gps=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)(?:,[^\]]*)?\]")
+def crash_reason(e: Exception) -> str:
+    """Why an order stopped on an error, in a line for the player (and for a serf that asked for it)."""
+    if isinstance(e, RconError):
+        return f"the game stopped answering ({e})"[:200]
+    return f"an error in the serf app ({type(e).__name__}: {e})"[:200]
+
+
 def fail_reason(report: str) -> str:
     """The line of a failed try's report that says what went wrong, for chat (live test: the first line was the
     "Steps done:" heading)."""
@@ -1305,9 +1313,18 @@ class Actor(FastPaths):
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
-                log.exception("order failed")
+                if isinstance(e, RconError):  # the game didn't answer, asked twice: a reason, not a traceback
+                    log.warning("order #%s failed: %s", o.id, e)
+                else:
+                    log.exception("order failed")
                 self.log({"kind": "error", "where": "order", "error": repr(e)})
                 o.status = "failed"
+                o.fail_reason = o.fail_reason or crash_reason(e)
+                if not (o.asked_by and o.via in ("serf", "remote")):  # (a serf that asked hears it from its notice)
+                    try:  # 12-16: a request failed with no reason given, and the serf could only say "no reason"
+                        await self.say(f"couldn't finish #{o.id}: {o.fail_reason}")
+                    except Exception:  # noqa: BLE001
+                        pass
             finally:
                 self.runner.abort = None
             self.log({"kind": "order_end", "order": o.id, "status": o.status, "secs": round(time.time() - t0, 1),
