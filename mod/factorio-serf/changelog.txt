@@ -1,4 +1,14 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.8
+Date: 2026-12-18
+  Features:
+    - The serf panel is a window you can move: drag it by its title bar anywhere on the screen. It stays where you put it, for each player, through hiding and showing it, the serf going offline and back, and saves. It first appears top left. A window left off the screen after a resolution change is pulled back on.
+    - A per-player setting, Dock the serf panel on the left, keeps it pinned to the left edge as before. Turning it off puts the window back where you left it.
+    - The Tasks window and the wiki note window open in the middle the first time, then where you last left them (closing and reopening, or a new note replacing the last), instead of jumping back to the middle every time. Each player's spots are their own, and one left off the screen after a resolution change is pulled back on.
+    - The serf panel, the Tasks window and the wiki note window each have - and + buttons in their title bar that make them smaller or bigger: three sizes, with the old size in the middle and first. The panel's order text, the Tasks window's lines and height, and the note's text grow and shrink. Each player's size for each window stays through hiding and showing, the serf going offline and back, closing and reopening, the next note, and saves.
+    - The serf panel has a minimise button (_) in its title bar. It collapses the panel to its title bar and one line, such as "2 serfs: 1 busy, 1 needs you", where it stands and still draggable; the same button (^) brings it back up where you left it, at its size. Each player's panel stays minimised through hiding and showing, the serf going offline and back, docking, and saves.
+    - /crew-panel hide and /crew-panel show do what they say, and /crew-panel reset puts the panel back where it first appeared and the Tasks and note windows back in the middle, all at their first sizes, with the panel expanded. /crew-panel on its own still shows or hides it.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.7
 Date: 2026-12-17
   Bugfixes:

@@ -1256,6 +1256,10 @@ end)
 script.on_event("factorio-serf-teach", function(e) teach(game.get_player(e.player_index)) end)
 script.on_event("factorio-serf-tasks", function(e) panel.toggle_tasks(game.get_player(e.player_index)) end)
 script.on_event(defines.events.on_gui_click, panel.on_click)
+script.on_event(defines.events.on_gui_location_changed, panel.on_moved)
+script.on_event({ defines.events.on_player_display_resolution_changed, defines.events.on_player_display_scale_changed },
+  panel.on_display_changed)
+script.on_event(defines.events.on_runtime_mod_setting_changed, panel.on_setting_changed)
 
 commands.add_command("serf", "Bring in an AI helper: /serf add [name] [model] [profile], /serf remove [name], /serf learn [name], /serf list, /serf help", function(cmd)
   local p = cmd.player_index and game.get_player(cmd.player_index)
@@ -1360,8 +1364,8 @@ commands.add_command("serf", "Bring in an AI helper: /serf add [name] [model] [p
   end
 end)
 
-commands.add_command("crew-panel", "Show or hide the serf panel.", function(cmd)
-  if cmd.player_index then panel.toggle(game.get_player(cmd.player_index)) end
+commands.add_command("crew-panel", "Show or hide the serf panel. /crew-panel hide, /crew-panel show, /crew-panel reset (back where it first appeared, the Tasks and note windows back in the middle).", function(cmd)
+  if cmd.player_index then panel.command(game.get_player(cmd.player_index), cmd.parameter) end
 end)
 
 remote.add_interface("factorio-serf", {
