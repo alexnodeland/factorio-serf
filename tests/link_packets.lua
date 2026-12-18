@@ -20,7 +20,11 @@ _G.game = { tick = 0, connected_players = {} }
 _G.helpers = {
   send_udp = function(port, data, player) sent[#sent + 1] = { port = port, data = data, player = player } end,
   recv_udp = function() end,
+  write_file = function(name, data, append, player)
+    _G.written[#_G.written + 1] = { name = name, data = data, append = append, player = player }
+  end,
 }
+_G.written = {}
 local link = require("link")
 link.init()
 
@@ -83,6 +87,35 @@ check("multi-byte text: no character cut across parts, and the parts rebuild it"
 -- a small reply is one packet
 local small = reply_parts('{"ok":true,"data":{}}')
 check("a small reply is one packet", #small == 1 and small[1].data == 'CC1 ab12 1 1\n{"ok":true,"data":{}}', #small)
+
+-- replies as files ("CF1" requests, mod 0.4.7: a Mac's Factorio dies after ~9,900 UDP sends, #19)
+local function file_reply(reply, payload)
+  sent, written = {}, {}
+  link.on_udp({ payload = payload or "CF1 cd34 1 1\n{}", player_index = 2, source_port = 6666 }, function() return reply end)
+  for _ = 1, 5 do
+    game.tick = game.tick + 1
+    link.udp_tick()
+  end
+  return written
+end
+local w = file_reply(scan)
+check("a CF1 request's reply is one file and no UDP send", #w == 1 and #sent == 0, #w .. " files, " .. #sent .. " sends")
+check("the file is factorio-serf/replies/<app's port>/<id>.txt, written for the player who asked, not appended",
+  w[1] and w[1].name == "factorio-serf/replies/6666/cd34.txt" and w[1].player == 2 and w[1].append == false,
+  w[1] and w[1].name)
+local head, body = w[1].data:match("^(CF1 cd34 %d+)\n(.*)$")
+check("it says the reply's length in bytes, then the whole reply", head == "CF1 cd34 " .. #scan and body == scan, head)
+local uni = string.rep("é漢🚂", 3000)
+local wu = file_reply(uni)
+local n = tonumber(wu[1].data:match("^CF1 cd34 (%d+)\n"))
+check("multi-byte text: the length counts bytes", n == #uni and n > utf8.len(uni), n)
+local parted = file_reply('{"ok":true}', "CF1 ef56 1 2\n{\"op\":")
+check("a request in parts answers once all parts are in", #parted == 0)
+parted = file_reply('{"ok":true}', 'CF1 ef56 2 2\n"ping"}')
+check("... then as a file", #parted == 1 and parted[1].name == "factorio-serf/replies/6666/ef56.txt", #parted)
+written = {}
+local plain = reply_parts('{"ok":true,"data":{}}')
+check("a CC1 request still gets UDP replies", #plain == 1 and #written == 0)
 
 print(FAILS == 0 and "ALL OK" or (FAILS .. " FAILED"))
 os.exit(FAILS == 0 and 0 or 1)

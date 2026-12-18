@@ -47,9 +47,12 @@ mod, the app tells you so in chat. Until everyone in the game has 0.4.4, running
 until the Mac restarts).
 
 On a Mac, Factorio also crashes after about 9,900 UDP replies in one launch: each one leaks a system resource
-(Factorio 2.1.25, [#19](https://github.com/alexnodeland/factorio-serf/issues/19)). The app polls the game fast only
-while a serf waits on a job, every second while one is idle, and every 5 seconds with none in the game. A serf at
-work still uses up the replies in an hour or two, and restarting Factorio starts the count again.
+(Factorio 2.1.25, [#19](https://github.com/alexnodeland/factorio-serf/issues/19)). With serf mod 0.4.7 the app asks
+for its replies as files in Factorio's script-output folder instead, which sends nothing over UDP. Set
+`FACTORIO_SCRIPT_OUTPUT` if your Factorio data folder isn't in the usual place, and `SERF_FILE_REPLIES=0` to keep UDP
+replies. With an older mod in the game, the app polls the game fast only while a serf waits on a job, every second
+while one is idle, and every 5 seconds with none in the game. A serf at work then still uses up the replies in an
+hour or two, and restarting Factorio starts the count again.
 
 From a checkout of this repo (for working on it): link `mod/factorio-serf` into your Factorio mods folder, start
 Factorio with `--enable-lua-udp 27200`, then run:
