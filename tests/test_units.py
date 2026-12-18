@@ -2307,6 +2307,105 @@ def test_team_takeover_greeting():
           set(said) == {"dig", "build"} and all("@all for all of us" in t for t in said.values()), said)
 
 
+def test_team_add_brings_back_away_serf():
+    """A serf sent away (/serf leave) comes back on /serf add <name> as on /serf join <name> (12-17: the add answered
+    "already here", the serf stayed away and nothing answered "@<name>"), whether the app was started with it away or
+    it was sent off while the app ran. While it waits, naming it tells the player how to bring it back."""
+    import asyncio as _a
+    import io
+    import tempfile
+    from contextlib import redirect_stdout
+    from types import SimpleNamespace
+    from jev.game import Hub
+    from jev.team import Team
+
+    class Crew:  # the mod as far as away goes: spawn of an away serf answers away, join brings it back
+        def __init__(self):
+            self.agents = {"dig": True, "build": False}  # name -> away
+            self.said, self.told, self.joins = [], [], []
+            self.hub = None
+
+        async def call(self, op, timeout=30, **kw):
+            if op == "poll":
+                return {"you": "alex", "client": "p2", "tick": 1, "players": 2}
+            if op == "list":
+                return {"agents": [{"name": n, "client": "p2"} for n in self.agents]}
+            if op == "spawn":
+                away = self.agents.setdefault(kw["name"], False)
+                return {"agent": kw["name"], "away": True} if away else {"agent": kw["name"], "position": [0, 0]}
+            if op == "join":
+                self.joins.append((kw.get("agent"), kw.get("player")))
+                self.agents[kw["agent"]] = False
+                self.hub.take({"events": [{"type": "joined", "agent": kw["agent"], "position": [1, 1]}]})
+                return {"position": [1, 1]}
+            if op == "say":
+                self.said.append((kw.get("agent"), kw.get("text")))
+            if op == "tell":
+                self.told.append(kw.get("text"))
+            if op == "recipes":
+                return {"recipes": {}}
+            if op == "query":
+                return {"items": []}
+            return {}
+
+    async def settle():
+        for _ in range(60):
+            await _a.sleep(0.01)
+
+    async def run():
+        crew = Crew()
+        hub = crew.hub = Hub(crew)
+        await hub.start()
+        team = Team(hub, SimpleNamespace(model="claude-sonnet-5-5"), Path(tempfile.mkdtemp()), think=False)
+        stop = _a.Event()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            task = _a.create_task(team.run(stop))
+            await settle()
+            start = (sorted(team.actors), sorted(team.away))
+            team._waiting()  # (printed at start when no serf is here; here one is, so called to see its words)
+            hub.take({"chat": [{"player": "alex", "message": "@dig are you there", "tick": 2},
+                               {"player": "alex", "message": "@dig hello?", "tick": 3}]})
+            await settle()
+            told_away = [t for t in crew.told if "dig is away" in t]
+            # started with dig away: /serf add dig brings it back
+            hub.take({"events": [{"type": "add", "player": "alex", "name": "dig", "position": [0, 0],
+                                  "surface": "nauvis"}]})
+            await settle()
+            back = (sorted(team.actors), sorted(team.away), crew.joins[:1], team._route(
+                {"player": "alex", "message": "@dig hi"})[0])
+            # sent away while the app runs, then /serf add build
+            hub.take({"events": [{"type": "left", "agent": "build"}]})
+            await settle()
+            left = team.actors["build"].g.away
+            crew.agents["build"] = True
+            hub.take({"events": [{"type": "add", "player": "alex", "name": "build"}]})
+            await settle()
+            again = (team.actors["build"].g.away, crew.joins[1:])
+            # a serf that's here: still "already here", no join
+            hub.take({"events": [{"type": "add", "player": "alex", "name": "dig"}]})
+            await settle()
+            here = (crew.told[-1], len(crew.joins))
+            stop.set()
+            await _a.wait_for(task, 5)
+        await hub.stop()
+        return start, told_away, back, left, again, here, out.getvalue()
+
+    start, told_away, back, left, again, here, printed = _a.run(run())
+    check("away serf: started with it away, the app says /serf join <name> brings one back (not just /serf add)",
+          start == (["build"], ["dig"]) and "/serf join dig (or /serf add dig)" in printed
+          and "Away: dig. In the game, /serf join <name> brings one back" in printed,
+          (start, printed[-300:]))
+    check("away serf: naming it while away tells the player how to bring it back, once",
+          len(told_away) == 1 and "/serf join dig" in told_away[0], told_away)
+    check("away serf: /serf add <name> brings back one taken over away (join called, actor starts, @name routes)",
+          back == (["build", "dig"], [], [("dig", "alex")], {"dig"}), back)
+    check("away serf: /serf add <name> brings back one sent off while the app ran",
+          left is True and again == (False, [("build", "alex")]), (left, again))
+    check("away serf: /serf add <name> for a serf that's here still says it's here", here == (
+        "[serf] dig is already here.", 2), here)
+
+
 def _messaging_team():
     """Two serfs of alex's in one team, with stand-ins for the game; the chat reader is stubbed (no model)."""
     import tempfile
