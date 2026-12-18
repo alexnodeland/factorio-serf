@@ -210,7 +210,7 @@ HELP = (
     "anyone lets other players and their serfs ask too, after your own orders; off stops it. @serf messaging says "
     "which it is.",
     "settings: @serf settings; @serf set effort low|medium|high|max; @serf use opus|sonnet|haiku|fable (the planner); "
-    "@serf set quick <model> (quick reads). A line starting with ! is a note for the developers."
+    "@serf set quick <model> (quick reads). A line starting with ! is a note for the developers. "
     "gunner: a serf with the gunner profile keeps the gun turrets loaded from storage by itself while it's idle; "
     "@<gunner> set ammo 20 sets how many magazines each should hold (10 by default); @<gunner> watch off / on pauses "
     "and resumes it.",
