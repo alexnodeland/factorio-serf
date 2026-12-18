@@ -140,7 +140,7 @@ end
 
 API.ping = function()
   return { pong = game.tick, version = script.active_mods["factorio-serf"], seed = game.surfaces.nauvis.map_gen_settings.seed,
-    features = { "message", "small_packets", "belt_search", "turrets" } }
+    features = { "message", "small_packets", "belt_search", "turrets", "file_replies" } }
 end
 
 -- A line from the serf app to one player (e.g. "that name is taken"). Over UDP: only to the app's own player.

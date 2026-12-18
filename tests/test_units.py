@@ -5062,6 +5062,83 @@ def test_ctrl_c_quits():
           (first, second, still, code) == ("ready", "stopping", True, 130) and "quitting now" in rest,
           (first, second, still, code, rest))
 
+
+def test_udp_file_replies():
+    """Replies as files (#19: on a Mac every UDP send from Factorio leaks, and the game dies at ~9,900 of them).
+    Against a stand-in mod on a real localhost socket: an app that finds "file_replies" in the ping asks for files
+    (CF1), reads each once all its bytes are there (not while half written), deletes it, and cleans up on close; with
+    SERF_FILE_REPLIES=0, or a mod without the feature, the replies stay on UDP."""
+    import asyncio as _a
+    import json as _json
+    import os
+    import tempfile
+    from jev import udp
+
+    class FakeMod(_a.DatagramProtocol):
+        def __init__(self, out, features):
+            self.out, self.features, self.udp_sent, self.files = out, features, 0, 0
+
+        def connection_made(self, transport):
+            self.t = transport
+
+        def datagram_received(self, data, addr):
+            head, _, body = data.partition(b"\n")
+            tag, rid, _i, _n = head.decode().split(" ")
+            req = _json.loads(body)
+            data_ = {"pong": 1, "features": self.features} if req["op"] == "ping" else {"text": "é" * 40000}
+            reply = _json.dumps({"ok": True, "data": data_})
+            if tag == "CC1":  # in parts of at most 8000 bytes, as the mod sends them (a Mac sends no bigger)
+                self.udp_sent += 1
+                parts = udp._split(reply, 8000)
+                for i, part in enumerate(parts, 1):
+                    self.t.sendto(f"CC1 {rid} {i} {len(parts)}\n".encode() + part, addr)
+                return
+            self.files += 1
+            d = Path(self.out, "factorio-serf", "replies", str(addr[1]))
+            d.mkdir(parents=True, exist_ok=True)
+            raw = f"CF1 {rid} {len(reply.encode())}\n".encode() + reply.encode()
+            f = d / f"{rid}.txt"
+            f.write_bytes(raw[: len(raw) // 2])  # half written first: the app must wait for the rest
+            _a.get_running_loop().call_later(0.1, f.write_bytes, raw)
+
+    async def run(features, flag):
+        out = tempfile.mkdtemp()
+        os.environ["FACTORIO_SCRIPT_OUTPUT"] = out
+        os.environ["SERF_FILE_REPLIES"] = flag
+        loop = _a.get_running_loop()
+        t, mod = await loop.create_datagram_endpoint(lambda: FakeMod(out, features), local_addr=("127.0.0.1", 0))
+        port = t.get_extra_info("sockname")[1]
+        crew = udp.UdpCrew(port)
+        try:
+            await crew.connect()
+            files_on = crew.replies is not None
+            udp_before = mod.udp_sent
+            big = await crew.call("big", timeout=5)
+            pings = await _a.gather(*[crew.call("ping", timeout=5) for _ in range(20)])
+            left = sorted(p.name for p in crew.replies.glob("*")) if crew.replies else []
+            d = crew.replies
+            await crew.close()
+            gone = d is None or not d.exists()
+            return (files_on, mod.udp_sent - udp_before, big["text"] == "é" * 40000,
+                    all(p.get("pong") == 1 for p in pings), left, gone)
+        finally:
+            t.close()
+            os.environ.pop("FACTORIO_SCRIPT_OUTPUT", None)
+            os.environ.pop("SERF_FILE_REPLIES", None)
+
+    on = _a.run(run(["file_replies"], "1"))
+    check("udp file replies: with the feature the app asks for files, and none of 21 replies comes by UDP",
+          on[0] is True and on[1] == 0, on[:2])
+    check("udp file replies: a big reply (multi-byte, 80 KB) read only once whole; 20 at once all answered",
+          on[2] is True and on[3] is True, on[2:4])
+    check("udp file replies: read files are deleted, and the folder goes on close", on[4] == [] and on[5] is True,
+          on[4:])
+    off = _a.run(run(["file_replies"], "0"))
+    old = _a.run(run(["small_packets"], "1"))
+    check("udp file replies: SERF_FILE_REPLIES=0, or a mod without the feature, keeps UDP replies",
+          off[0] is False and off[1] == 21 and off[2] and old[0] is False and old[1] == 21 and old[2],
+          (off[:3], old[:3]))
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

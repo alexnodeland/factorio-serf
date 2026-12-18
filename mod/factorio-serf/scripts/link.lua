@@ -15,6 +15,11 @@ local ONLINE_TICKS = 60 * 20
 -- Message too long" in factorio-current.log; 12-16: 28 scans in two hours). 8000 plus the header stays under it.
 local CHUNK = 8000
 local MAX_PARTS = 64 -- of a request we receive (the app sends up to 60000 bytes a packet)
+-- Replies as files, for an app that asks ("CF1" requests): on a Mac every helpers.send_udp leaks one libnotify
+-- registration in Factorio (2.1.25), and the process dies at about 9,900 of them (#19). write_file builds no
+-- address. The file is script-output/<REPLY_DIR>/<app's port>/<id>.txt, "CF1 <id> <bytes>\n<reply>", written only on
+-- the machine of the player whose app asked; the app reads it once the length is all there, and deletes it.
+local REPLY_DIR = "factorio-serf/replies"
 
 function link.init()
   storage.feed = storage.feed or {}
@@ -149,7 +154,7 @@ function link.udp_tick()
 end
 
 function link.on_udp(e, dispatch)
-  local id, i, n, body = e.payload:match("^CC1 (%w+) (%d+) (%d+)\n(.*)$")
+  local tag, id, i, n, body = e.payload:match("^(C[CF]1) (%w+) (%d+) (%d+)\n(.*)$")
   if not id then return end
   i, n = tonumber(i), tonumber(n)
   if n < 1 or n > MAX_PARTS or i < 1 or i > n then return end
@@ -164,7 +169,12 @@ function link.on_udp(e, dispatch)
     storage.udp_parts[key] = nil
   end
   local reply = dispatch(body, { client = client, player_index = e.player_index, udp = true })
-  send(e.source_port, e.player_index, id, reply)
+  if tag == "CF1" then
+    helpers.write_file(REPLY_DIR .. "/" .. e.source_port .. "/" .. id .. ".txt",
+      "CF1 " .. id .. " " .. #reply .. "\n" .. reply, false, e.player_index)
+  else
+    send(e.source_port, e.player_index, id, reply)
+  end
 end
 
 function link.gc()

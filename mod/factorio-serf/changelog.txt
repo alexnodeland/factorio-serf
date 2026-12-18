@@ -1,4 +1,9 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.7
+Date: 2026-12-17
+  Bugfixes:
+    - On a Mac, Factorio crashed after about 9,900 replies to the serf app in one launch (every UDP send leaks a system resource in Factorio 2.1.25; about 1.5 hours of play with serfs). The serf app can now ask for its replies as files in script-output instead (ping lists file_replies), which sends nothing over UDP. Requests still come over UDP, and an app that doesn't ask gets UDP replies as before.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.6
 Date: 2026-12-17
   Changes:
