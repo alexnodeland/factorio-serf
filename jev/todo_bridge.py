@@ -29,7 +29,8 @@ def signature(t: dict) -> str:
 
 
 class TodoBridge:
-    POLL = 3.0
+    POLL = 3.0  # while the serf has orders
+    POLL_IDLE = 10.0  # with none: each look is a UDP reply from the game, and a Mac has ~9,900 per launch (#19)
 
     def __init__(self, actor):
         self.a = actor
@@ -59,8 +60,9 @@ class TodoBridge:
             if getattr(o, "todo_id", None) is not None:
                 self.by_task[o.todo_id] = o.id
         while True:
-            await asyncio.sleep(self.POLL)
-            if self.a.g.empty:
+            busy = getattr(self.a, "_busy", None)
+            await asyncio.sleep(self.POLL if busy is None or busy() else self.POLL_IDLE)
+            if self.a.g.empty or getattr(self.a.g, "away", False):  # (away: its tasks wait for /serf join)
                 continue
             try:
                 await self.tick()

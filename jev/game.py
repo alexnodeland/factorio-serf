@@ -43,6 +43,33 @@ def serf_name(asked: str | None, player: str, taken: set[str]) -> str:
     return f"{base}-serf{int(time.time()) % 10000}"
 
 
+# How long between polls. Each poll's reply is one UDP send from the game, and Factorio on a Mac dies after about
+# 9,900 of those in one launch (#19): polling 4 times a second used them up in 1.5 hours of play, serfs idle or away.
+# So the app polls fast only while a step waits on a job's result (a new wait polls at once), and slowly otherwise.
+POLL_IDLE = 1.0  # a serf here with no job result awaited (chat is heard within a second)
+POLL_REST = 5.0  # no serf here (none yet, or all sent away), or nobody in the game
+
+
+def poll_pause(busy_secs: float, empty: bool, views: list["Game"]) -> float:
+    """Seconds until the next poll, for the serfs `views` this poll is for."""
+    if empty:
+        return POLL_REST
+    if any(g._waiters for g in views):
+        return busy_secs
+    if any(not g.away for g in views):
+        return max(busy_secs, POLL_IDLE)
+    return max(busy_secs, POLL_REST)
+
+
+async def rest(hurry: asyncio.Event, secs: float) -> None:
+    """Sleep `secs`, or less if a step starts waiting on a job's result meanwhile."""
+    try:
+        await asyncio.wait_for(hurry.wait(), secs)
+    except asyncio.TimeoutError:
+        pass
+    hurry.clear()
+
+
 class Game:
     def __init__(self, crew: Crew, name: str = "serf", poll_secs: float = 0.25, idle_when_empty: bool = False):
         self.crew, self.name, self.poll_secs = crew, name, poll_secs
@@ -55,6 +82,7 @@ class Game:
         self.events: asyncio.Queue = asyncio.Queue()
         self._waiters: dict[int, asyncio.Future] = {}
         self._results: dict[int, dict] = {}  # results that arrived before anyone waited for them
+        self._hurry = asyncio.Event()  # a step waits on a job's result: poll now (own poll loop only)
         self._task: asyncio.Task | None = None
         self.tick = 0
         self.last_poll = 0.0
@@ -176,7 +204,7 @@ class Game:
             except (GameError, RconError, asyncio.TimeoutError) as e:
                 log.warning("poll failed: %r", e)
                 await asyncio.sleep(1)
-            await asyncio.sleep(5.0 if self.empty else self.poll_secs)
+            await rest(self._hurry, poll_pause(self.poll_secs, self.empty, [self]))
 
     def _took(self, d: dict) -> None:
         """What every poll says about the game itself (the same for every serf of the app)."""
@@ -210,6 +238,7 @@ class Game:
             return self._results.pop(jid)
         fut = asyncio.get_running_loop().create_future()
         self._waiters[jid] = fut
+        (self.hub or self)._hurry.set()  # (the poll may be resting a second or more)
         try:
             return await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:
@@ -365,6 +394,7 @@ class Hub:
         self.you: str | None = None
         self.client: str | None = None
         self.tick, self.players, self.empty, self.last_poll = 0, None, False, 0.0
+        self._hurry = asyncio.Event()  # a serf's step waits on a job's result: poll now
         self._task: asyncio.Task | None = None
 
     async def call(self, op: str, timeout: float = 30, **kw):
@@ -417,7 +447,7 @@ class Hub:
             except Exception:  # noqa: BLE001  (the only poll loop: a bug in handing out must not end it)
                 log.exception("handing out a poll failed")
                 await asyncio.sleep(1)
-            await asyncio.sleep(5.0 if self.empty else self.poll_secs)
+            await rest(self._hurry, poll_pause(self.poll_secs, self.empty, self.views))
 
     def take(self, d: dict) -> None:
         """One poll's worth, handed out."""

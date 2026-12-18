@@ -4930,6 +4930,87 @@ def test_work_loop_survives_game_errors():
         quiet = False
     check("work loop: the status line over the serf ignores a game that doesn't answer", quiet)
 
+
+def test_poll_pace():
+    """How often the app polls the game (#19: each reply is a UDP send, and Factorio on a Mac dies after about 9,900
+    of them in one launch; polling 4 times a second used them up in 1.5 hours with the serfs away). Fast only while a
+    step waits on a job's result, every second with a serf here, every 5 s with none here or nobody in the game; a new
+    wait polls at once. The Todo-List look rests while the serf is away and slows while it has no orders."""
+    import asyncio as _a
+    from types import SimpleNamespace
+    from jev.game import Game, Hub, poll_pause
+    from jev.todo_bridge import TodoBridge
+
+    here, away = Game(None, "here"), Game(None, "away")
+    away.away = True
+    tiers = [poll_pause(0.25, True, [here]), poll_pause(0.25, False, []), poll_pause(0.25, False, [away]),
+             poll_pause(0.25, False, [here, away])]
+    here._waiters[1] = None
+    tiers.append(poll_pause(0.25, False, [here, away]))
+    here._waiters.clear()
+    check("poll pace: 5 s with nobody in the game, no serf or all away; 1 s with one here; 0.25 s while a result is "
+          "awaited", tiers == [5.0, 5.0, 5.0, 1.0, 0.25], tiers)
+
+    class Crew:
+        def __init__(self):
+            self.polls, self.ready = 0, []
+
+        async def call(self, op, timeout=30, **kw):
+            if op != "poll":
+                return {}
+            self.polls += 1
+            out = {"tick": self.polls, "players": 2, "you": "alex", "client": "p2"}
+            if self.ready:
+                out["results"] = {"dig": [{"id": j, "ok": True} for j in self.ready]}
+                self.ready = []
+            return out
+
+    async def hub_run():
+        crew = Crew()
+        hub = Hub(crew)
+        g = hub.view("dig")
+        await hub.start()
+        await _a.sleep(0.3)
+        crew.ready = [7]
+        loop = _a.get_running_loop()
+        t0 = loop.time()
+        r = await g.wait_job(7, timeout=5)
+        waited = loop.time() - t0
+        await _a.sleep(0.05)
+        p0 = crew.polls
+        await _a.sleep(2.1)
+        idle = crew.polls - p0
+        await hub.stop()
+        return r.get("ok"), waited, idle
+
+    ok, waited, idle = _a.run(hub_run())
+    check("poll pace: a step's wait polls at once (the result comes in well under the 1 s pace), then about one poll "
+          "a second while the serf idles", ok is True and waited < 0.5 and 1 <= idle <= 3, (ok, waited, idle))
+
+    async def todo_run(busy, is_away):
+        g = SimpleNamespace(empty=False, away=is_away)
+        a = SimpleNamespace(g=g, orders=[], _busy=lambda: busy)
+        t = TodoBridge(a)
+        t.POLL, t.POLL_IDLE = 0.01, 0.05
+        n = 0
+
+        async def tick():
+            nonlocal n
+            n += 1
+        t.tick = tick
+        task = _a.create_task(t.loop())
+        await _a.sleep(0.3)
+        task.cancel()
+        try:
+            await task
+        except _a.CancelledError:
+            pass
+        return n
+
+    busy_n, idle_n, away_n = _a.run(todo_run(True, False)), _a.run(todo_run(False, False)), _a.run(todo_run(False, True))
+    check("poll pace: the Todo-List look runs fast with orders, slower without, never while the serf is away",
+          busy_n > 2 * idle_n and idle_n >= 3 and away_n == 0, (busy_n, idle_n, away_n))
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
