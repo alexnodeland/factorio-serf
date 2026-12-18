@@ -5,8 +5,8 @@ it is free text for people (`serf:mall main mall`). `serf:mallard` is not a mall
 - `mall`: the containers and machine outputs within MALL_RADIUS tiles of a `serf:mall` tag are the mall, and getting
   items looks there right after what logistic robots can bring (Runner.from_malls).
 - `dump`: the containers within DUMP_RADIUS tiles of a `serf:dump` tag are the dump, where a serf puts the spares it
-  carries (Runner.tidy), nearest dump first, at any distance. A dump inside a mall is an "easy mall" (Martin): its
-  chests take spares and are fetched from like any mall chest. Mall chests with no dump over them never take spares.
+  carries (Runner.tidy), nearest dump first, at any distance. A dump inside a mall is an "easy mall" (a player's term):
+  its chests take spares and are fetched from like any mall chest. Mall chests with no dump over them never take spares.
 
 Tags are read with the mod's `tags` op, at most once a minute per planet, and nothing in a tag's text or position can
 break getting items: odd tags are skipped.
@@ -22,8 +22,8 @@ import time
 
 log = logging.getLogger("jev.roletags")
 
-MALL_RADIUS = 48      # the mall: everything within this many tiles of its tag (Martin: "make it a 48 radius")
-DUMP_RADIUS = 10      # the dump: the containers within this many tiles of its tag (Martin: "pretty small, like 10")
+MALL_RADIUS = 48      # the mall: everything within this many tiles of its tag (a player: "make it a 48 radius")
+DUMP_RADIUS = 10      # the dump: the containers within this many tiles of its tag (a player: "pretty small, like 10")
 ROLES = ("mall", "dump")  # the role words that mean something
 TTL = 60.0            # seconds a read of the tags is good for
 READ_LIMIT = 500      # tags asked for in a first read, nearest first; more are read when the planet has more
@@ -120,7 +120,7 @@ class RoleTags:
     async def malls(self, g, at, surface: str | None = None) -> list[dict]:
         """The malls on the serf's planet, nearest to `at` first, each {x, y, text, d}. [] when there are none or
         the tags can't be read (an old mod, a lost reply): getting items then goes on as without malls."""
-        # every mall, at any distance (Martin's Q2: "All malls first")
+        # every mall, at any distance (a player's answer: "All malls first")
         return self._nearest((await self._read(g, at, surface)).get("mall") or [], at)
 
     async def dumps(self, g, at, surface: str | None = None) -> list[dict]:

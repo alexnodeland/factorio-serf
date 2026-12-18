@@ -34,7 +34,7 @@ FISH_DEFAULT = 20     # raw fish to catch when a step or order names no number
 PICK_MARKED_MAX = 128.0  # pick_marked's widest radius: every round re-sweeps its box with zone calls (actor.MARKED_MAX)
 
 # Hand-grabbing off belts (Runner.grab_belts). The mod's grab searches 64 tiles around a point and gives up after
-# ~30 s; Martin: "raise the radius to 128 for hand grabbing, and give it 2 mins of grab time". The app gets there
+# ~30 s; a player: "raise the radius to 128 for hand grabbing, and give it 2 mins of grab time". The app gets there
 # without a mod change: it searches around the serf, then around a ring of GRAB_RING_N points GRAB_RING tiles out,
 # and calls grab again until the item's 2 minutes are spent or it has enough. 128 is a hard limit: a ring point plus
 # its 64-tile circle never reaches past GRAB_REACH (half a tile kept for the belt's own size), so no belt beyond 128
@@ -270,8 +270,8 @@ WORKERS = {"assembling-machine", "furnace", "mining-drill", "lab", "boiler", "ge
 FLUID_MACHINES = {"oil-refinery", "chemical-plant", "boiler", "steam-engine", "pumpjack", "offshore-pump", "pump"}
 
 POCKET_FAR = 100     # a mall farther than this: hand-craft from the pockets first when they cover POCKET_SHARE
-POCKET_SHARE = 0.4   # (Martin: "if the plates on the character won't cover 40% then just go to the mall")
-MALL_WAIT = 180      # seconds the serf waits at a mall that makes an item before it mines for it (Martin: "they
+POCKET_SHARE = 0.4   # (a player: "if the plates on the character won't cover 40% then just go to the mall")
+MALL_WAIT = 180      # seconds the serf waits at a mall that makes an item before it mines for it (a player: "they
 #                      should prefer waiting at the mall than mining"; "not a hard, absolute rule")
 MALL_POLL = 10       # seconds between looks at the mall's output while waiting
 MALL_GAVE_UP = 300   # after a wait that ran out, the same item gets no new wait for this long (a stopped mall)
@@ -1015,7 +1015,7 @@ class Runner:
         if not pick:
             return None
         item, count, mall, at = pick
-        # robots and other chests come before any wait (Martin ruled out mining, not them)
+        # robots and other chests come before any wait (a player ruled out mining, not them)
         if await self.robots_bring({item: count}):
             if (await self.refresh_inventory()).get(item, 0) >= count:
                 return item, count
@@ -1361,7 +1361,8 @@ class Runner:
                         fi = await self._act({"op": "fetch", "item": ing, "count": need}, timeout=300)
                         if not fi.get("ok") and ing in MINEABLE:
                             # raw: mine it (wood from trees that drop it: 4 per tree), but a mall that makes what
-                            # it's for gets a wait first (Martin: "they should prefer waiting at the mall than mining")
+                            # it's for gets a wait first (a player: "they should prefer waiting at the mall than
+                            # mining")
                             short_ing = need - (await self.refresh_inventory()).get(ing, 0)
                             if short_ing <= 300 and await self.can_mine(ing):
                                 if await self.wait_at_mall(chain):
