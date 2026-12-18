@@ -22,4 +22,11 @@ data:extend({
     maximum_value = 10,
     order = "c",
   },
+  {
+    type = "bool-setting",
+    name = "factorio-serf-panel-docked",
+    setting_type = "runtime-per-user",
+    default_value = false,
+    order = "d",
+  },
 })

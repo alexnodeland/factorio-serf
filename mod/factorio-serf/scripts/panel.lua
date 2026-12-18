@@ -1,5 +1,5 @@
--- What each agent is doing right now, for every player: a top-left panel (state, task, latest thought) and a
--- short state line over the agent's head. The orchestrator pushes state (API.status); jobs come from the queue.
+-- What each agent is doing right now, for every player: a panel (state, task, latest thought) that floats where the
+-- player drags it (first top left) or docks on the left, and a short state line over the agent's head. The orchestrator pushes state (API.status); jobs come from the queue.
 -- "idle" only shows when the model is out of usage: otherwise an agent is thinking or doing something.
 local agents = require("scripts.agents")
 local jobs = require("scripts.jobs")
@@ -9,6 +9,7 @@ local panel = {}
 local NAME = "factorio_serf_panel"
 local TASKS = "factorio_serf_tasks"
 local NOTE = "factorio_serf_note"
+local NOTE_TEXT = NOTE .. "_text"   -- the note's text box (not "text", which on the frame reads its text attribute)
 
 local C = {
   thinking = { 0.55, 0.75, 1 }, doing = { 0.5, 0.95, 0.5 }, warn = { 1, 0.65, 0.2 }, bad = { 1, 0.35, 0.3 },
@@ -109,36 +110,227 @@ function panel.refresh()
   end
 end
 
+-- Where the main panel lives. It floats in gui.screen, where the player can drag it by its title bar, unless they
+-- turned on the per-player setting that docks it on the left as before (gui.left, which Factorio pins to the left
+-- edge). Its spot is kept per player in storage, so it survives the panel being destroyed (hidden, no serf shown,
+-- docking) and saves. Martin, 17 Dec: "its kinda in the way".
+local DOCKED = "factorio-serf-panel-docked"
+
+local function docked(p)
+  local s = p.mod_settings and p.mod_settings[DOCKED]
+  return s and s.value == true or false
+end
+
+-- The first spot: top left, where the docked panel sits, in pixels at the player's display scale.
+local function first_spot(p)
+  local s = p.display_scale or 1
+  return { x = math.floor(10 * s), y = math.floor(60 * s) }
+end
+
+-- A spot with the window's top-left corner well inside the screen (after a resolution or scale change, a spot kept
+-- from a bigger screen can be off it).
+local function on_screen(p, loc)
+  local r = p.display_resolution or { width = 1920, height = 1080 }
+  local m = math.floor(60 * (p.display_scale or 1))
+  local x = math.max(0, math.min(loc.x or 0, r.width - m))
+  local y = math.max(0, math.min(loc.y or 0, r.height - m))
+  return { x = math.floor(x), y = math.floor(y) }
+end
+
+local function spots()
+  storage.panel_spot = storage.panel_spot or {}
+  return storage.panel_spot
+end
+
+-- The Tasks and note windows' spots, per window and per player: each opens centred the first time, then where that
+-- player last left it (closed and reopened, or a new note replacing the last), instead of re-centring every time.
+local WINDOWS = { [TASKS] = true, [NOTE] = true }
+
+local function window_spots(name)
+  storage.window_spot = storage.window_spot or {}
+  storage.window_spot[name] = storage.window_spot[name] or {}
+  return storage.window_spot[name]
+end
+
+-- Put a just-opened Tasks or note window where the player left it (pulled on screen), or centred the first time.
+local function place_window(p, f)
+  local spot = window_spots(f.name)[p.index]
+  if spot then f.location = on_screen(p, spot) else f.auto_center = true end
+end
+
+-- Sizes. Factorio has no drag-to-resize for mod windows, so each window has smaller and bigger buttons in its title
+-- bar that step through three sizes, today's in the middle and the default. The size is what the player reads: the
+-- panel's order text width, the Tasks window's height and line width, the note's text box. Kept per window and per
+-- player in storage (an index into these lists; none means today's), so it survives the window being destroyed and
+-- saves. /crew-panel reset forgets it.
+local SIZES = {
+  [NAME] = { { order = 330 }, { order = 420 }, { order = 560 } },
+  [TASKS] = { { height = 400, line = 360 }, { height = 560, line = 460 }, { height = 760, line = 620 } },
+  [NOTE] = { { width = 360, height = 240 }, { width = 480, height = 320 }, { width = 680, height = 480 } },
+}
+local TODAY = 2
+
+local function size_index(p, name)
+  local kept = storage.window_size and storage.window_size[name]
+  return kept and kept[p.index] or TODAY
+end
+
+local function size_of(p, name) return SIZES[name][size_index(p, name)] end
+
+-- The size buttons, named <window>_smaller and <window>_bigger.
+local SIZE_BUTTONS = {}
+for name in pairs(SIZES) do
+  SIZE_BUTTONS[name .. "_smaller"] = { name, -1 }
+  SIZE_BUTTONS[name .. "_bigger"] = { name, 1 }
+end
+
+local function size_buttons(bar, name)
+  bar.add { type = "button", name = name .. "_smaller", caption = "-", style = "frame_action_button",
+    tooltip = { "factorio-serf-gui.smaller" } }
+  bar.add { type = "button", name = name .. "_bigger", caption = "+", style = "frame_action_button",
+    tooltip = { "factorio-serf-gui.bigger" } }
+end
+
+-- Minimised: the main panel collapsed to its title bar and one summary line ("2 serfs: 1 busy, 1 needs you"), with
+-- no serf strips and no Tasks button. Per player in storage, so it survives the panel being destroyed (hidden, no serf
+-- shown, docking) and saves; /crew-panel reset expands it. Martin, 17 Dec: "it needs a minimise button", "and a
+-- maximise thing too", "like to bring it back up": one button that flips between the two.
+local MINIMISE = NAME .. "_minimise"
+
+local function minimised(p)
+  return storage.panel_min ~= nil and storage.panel_min[p.index] == true
+end
+
+-- The minimised panel's one line: how many serfs are shown, how many run an order, and how many need the player.
+local function summary_of(cards)
+  local n, busy, needs = #cards, 0, 0
+  for _, a in ipairs(cards) do
+    local now = a.board and a.board.now
+    if now and now.needs then needs = needs + 1
+    elseif now then busy = busy + 1 end
+  end
+  local parts = {}
+  if busy > 0 then parts[#parts + 1] = busy .. " busy" end
+  if needs > 0 then parts[#parts + 1] = color(C.thinking, needs .. " needs you") end
+  return n .. (n == 1 and " serf" or " serfs") .. (#parts > 0 and (": " .. table.concat(parts, ", ")) or "")
+end
+
+-- The main panel's title bar: the title, a grip, the size buttons and the minimise button. Floating, the title, grip
+-- and bar drag the panel; docked (gui.left can't be dragged) the bar only holds the title and the buttons.
+local function title_bar(f, brand, dock, min)
+  local bar = f.add { type = "flow", name = "titlebar", direction = "horizontal" }
+  local t = bar.add { type = "label", name = "title", caption = brand.title, style = "frame_title" }
+  local grip = bar.add { type = "empty-widget", name = "grip", style = not dock and "draggable_space_header" or nil }
+  grip.style.horizontally_stretchable = true
+  grip.style.height = 24
+  grip.style.minimal_width = 24
+  if not dock then
+    bar.drag_target = f
+    t.drag_target = f
+    grip.drag_target = f
+  end
+  size_buttons(bar, NAME)
+  bar.add { type = "button", name = MINIMISE, caption = min and "^" or "_", style = "frame_action_button",
+    tooltip = { min and "factorio-serf-gui.restore" or "factorio-serf-gui.minimise" } }
+end
+
 function panel.draw_left(p, cards, brand)
   do
     local on = #cards > 0
     if p.is_shortcut_available("factorio-serf-teach") ~= on then p.set_shortcut_available("factorio-serf-teach", on) end
-    local f = p.gui.left[NAME]
+    local dock = docked(p)
+    local where = dock and p.gui.left or p.gui.screen
+    -- the panel in the other place (the 0.4.7 one in gui.left, or the setting just changed) goes
+    local other = (dock and p.gui.screen or p.gui.left)[NAME]
+    if other then other.destroy() end
+    local f = where[NAME]
     if #cards == 0 or storage.panel_hidden[p.index] then
       if f then f.destroy() end
     else
-      if f and not f.body then f.destroy() f = nil end  -- a panel from before the Tasks button
-      if not f then
-        f = p.gui.left.add { type = "frame", name = NAME, caption = brand.title, direction = "vertical" }
-        f.style.maximal_width = 440
-        f.add { type = "flow", name = "body", direction = "vertical" }
-        f.add { type = "button", name = TASKS .. "_open", caption = "Tasks (Ctrl+Shift+J)",
-          tooltip = "What your serf is doing: its plan's steps and its queue" }
+      local min = minimised(p)
+      -- a panel of an older shape (no body, no title bar, no size or minimise buttons), or minimised or expanded when
+      -- the player wants the other, is drawn again (at the spot kept for it)
+      if f and not (f.titlebar and f.titlebar[MINIMISE] and f.titlebar[NAME .. "_bigger"]
+          and (min and f.summary or (not min and f.body))) then
+        f.destroy() f = nil
       end
-      f.caption = brand.title
-      local body = f.body
-      body.clear()
-      for i, a in ipairs(cards) do
-        if i > 1 then body.add { type = "line" } end
-        panel.draw_strip(body, a)
+      if not f then
+        f = where.add { type = "frame", name = NAME, direction = "vertical" }
+        title_bar(f, brand, dock, min)
+        if not dock then f.location = on_screen(p, spots()[p.index] or first_spot(p)) end
+        if min then
+          f.add { type = "label", name = "summary", caption = "" }
+        else
+          f.add { type = "flow", name = "body", direction = "vertical" }
+          f.add { type = "button", name = TASKS .. "_open", caption = "Tasks (Ctrl+Shift+J)",
+            tooltip = "What your serf is doing: its plan's steps and its queue" }
+        end
+      end
+      f.titlebar.title.caption = brand.title
+      local width = size_of(p, NAME).order
+      f.style.maximal_width = width + 20  -- never narrower than the order text
+      if min then
+        local caption = summary_of(cards)
+        if f.summary.caption ~= caption then f.summary.caption = caption end
+      else
+        local body = f.body
+        body.clear()
+        for i, a in ipairs(cards) do
+          if i > 1 then body.add { type = "line" } end
+          panel.draw_strip(body, a, width)
+        end
       end
     end
   end
 end
 
+-- The game says one of the player's screen windows moved (the player dragged it). Keep the panel's new spot. Other
+-- mods' windows and elements already gone are none of ours.
+function panel.on_moved(e)
+  local el = e.element
+  if not (el and el.valid) then return end
+  local name = el.name
+  if name ~= NAME and not WINDOWS[name] then return end
+  local p = game.get_player(e.player_index)
+  if not (p and p.gui.screen[name] == el) then return end
+  local l = el.location
+  if not l then return end
+  local kept = name == NAME and spots() or window_spots(name)
+  kept[p.index] = { x = l.x, y = l.y }
+end
+
+-- The player's resolution or display scale changed: pull the open panel, Tasks and note windows back on screen. A
+-- closed one is put on screen when it next opens.
+function panel.on_display_changed(e)
+  local p = game.get_player(e.player_index)
+  if not p then return end
+  local ok, err = pcall(function()
+    for _, name in ipairs({ NAME, TASKS, NOTE }) do
+      local f = p.gui.screen[name]
+      local l = f and f.location
+      if l then
+        local c = on_screen(p, l)
+        if c.x ~= l.x or c.y ~= l.y then
+          f.location = c
+          if name == NAME then spots()[p.index] = c
+          elseif window_spots(name)[p.index] then window_spots(name)[p.index] = c end
+        end
+      end
+    end
+  end)
+  if not ok then panel.gui_error(p, err) end
+end
+
+-- The docked setting changed: the next draw puts the panel where the setting says, now.
+function panel.on_setting_changed(e)
+  if e.setting ~= DOCKED or not e.player_index then return end
+  panel.refresh()
+end
+
 -- The always-on strip for one serf (mockup C): name and state, the step it's on with a progress bar, its order, and
 -- how many orders wait, need the player or failed lately. From the board its app sends (API.board).
-function panel.draw_strip(parent, a)
+function panel.draw_strip(parent, a, width)
+  width = width or SIZES[NAME][TODAY].order
   local long, _, c, clock = state_of(a)
   local b = a.board or {}
   local now, plan = b.now, b.plan
@@ -150,10 +342,10 @@ function panel.draw_strip(parent, a)
   end
   local top = parent.add { type = "flow", direction = "horizontal" }
   top.style.horizontal_spacing = 8
-  top.style.minimal_width = 380  -- as wide as the progress bar, so what sits at the right edge stays put
+  top.style.minimal_width = width - 40  -- as wide as the progress bar, so what sits at the right edge stays put
   top.add { type = "label", caption = color(a.color, "[font=default-bold]" .. a.name .. "[/font]") }
   local st = top.add { type = "label", caption = color(c, long) }
-  st.style.maximal_width = 290
+  st.style.maximal_width = width - 130
   local right = {}
   if #steps > 0 then right[#right + 1] = "step " .. (cur or done) .. " of " .. #steps end
   if clock then right[#right + 1] = clock end
@@ -165,12 +357,12 @@ function panel.draw_strip(parent, a)
   if #steps > 0 then
     local bar = parent.add { type = "progressbar", value = done / #steps }
     bar.style.horizontally_stretchable = true
-    bar.style.minimal_width = 380
+    bar.style.minimal_width = width - 40
   end
   if now then
     local l = parent.add { type = "label", caption = "[font=default-small]#" .. tostring(now.id) .. " " .. tostring(now.text or "") .. "[/font]" }
     l.style.single_line = false
-    l.style.maximal_width = 420
+    l.style.maximal_width = width
   end
   local failed = 0
   for _, o in ipairs(b.recent or {}) do if o.status == "failed" then failed = failed + 1 end end
@@ -194,14 +386,17 @@ local function mins(secs)
   return math.floor(secs / 60) .. "m " .. (secs % 60) .. "s"
 end
 
+local LINE = SIZES[TASKS][TODAY].line  -- the line width of the Tasks window being filled (fill_tasks sets it)
+
 local function add_line(parent, text, font)
   local l = parent.add { type = "label", caption = font and ("[font=" .. font .. "]" .. text .. "[/font]") or text }
   l.style.single_line = false
-  l.style.maximal_width = 460
+  l.style.maximal_width = LINE
   return l
 end
 
-local function fill_tasks(box)
+local function fill_tasks(box, line)
+  LINE = line or SIZES[TASKS][TODAY].line
   box.clear()
   local names = {}
   for name in pairs(storage.agents) do names[#names + 1] = name end
@@ -259,19 +454,21 @@ end
 local function open_tasks(p)
   local f = p.gui.screen[TASKS]
   if f then return f end
+  local size = size_of(p, TASKS)
   f = p.gui.screen.add { type = "frame", name = TASKS, direction = "vertical" }
-  f.style.maximal_width = 500
+  f.style.maximal_width = size.line + 40
   local bar = f.add { type = "flow", direction = "horizontal" }
   local title = bar.add { type = "label", caption = "[font=default-bold]Serf tasks[/font]" }
   title.drag_target = f
   local pad = bar.add { type = "label", caption = "" }  -- pushes the button right, and drags the window too
   pad.style.horizontally_stretchable = true
   pad.drag_target = f
+  size_buttons(bar, TASKS)
   bar.add { type = "button", name = TASKS .. "_close", caption = "Close", tooltip = "Ctrl+Shift+J opens it again" }
   local sp = f.add { type = "scroll-pane", name = "scroll" }
-  sp.style.maximal_height = 560
+  sp.style.maximal_height = size.height
   sp.add { type = "flow", name = "box", direction = "vertical" }
-  f.auto_center = true
+  place_window(p, f)
   return f
 end
 
@@ -285,7 +482,7 @@ function panel.refresh_tasks(force)
     if not f then
       storage.tasks_open[idx] = nil
     elseif force or (storage.tasks_drawn or {})[idx] ~= newest or game.tick % 300 == 0 then
-      local ok, err = pcall(fill_tasks, f.scroll.box)
+      local ok, err = pcall(fill_tasks, f.scroll.box, size_of(p, TASKS).line)
       if not ok then panel.gui_error(p, err) end
       storage.tasks_drawn = storage.tasks_drawn or {}
       storage.tasks_drawn[idx] = newest
@@ -324,7 +521,42 @@ function panel.on_click(e)
   -- el afterwards is a fatal "LuaGuiElement was invalid" error that ends a multiplayer game.
   local name = el.name
   if name == TASKS .. "_close" or name == TASKS .. "_open" then panel.toggle_tasks(p) return end
+  local sb = SIZE_BUTTONS[name]
+  if sb then panel.resize(p, sb[1], sb[2]) return end
+  if name == MINIMISE then panel.minimise(p) return end
   if name == NOTE .. "_close" and p.gui.screen[NOTE] then p.gui.screen[NOTE].destroy() end
+end
+
+-- Give an open Tasks or note window the player's size for it now (the main panel takes it on its next draw).
+local function apply_size(p, name)
+  local f = p.gui.screen[name]
+  if not f then return end
+  local size = size_of(p, name)
+  if name == TASKS then
+    f.style.maximal_width = size.line + 40
+    f.scroll.style.maximal_height = size.height
+    fill_tasks(f.scroll.box, size.line)
+  elseif name == NOTE then
+    -- The text box's name isn't "text": on the frame, f.text is the frame's own text attribute (only textfields and
+    -- text boxes have one), and reading it is a runtime error, not a child lookup.
+    local box = f[NOTE_TEXT]
+    if box then
+      box.style.width = size.width
+      box.style.height = size.height
+    end
+  end
+end
+
+-- A size button: one step smaller or bigger for this player's window; past either end nothing changes.
+function panel.resize(p, name, step)
+  local i = math.max(1, math.min(#SIZES[name], size_index(p, name) + step))
+  if i == size_index(p, name) then return end
+  storage.window_size = storage.window_size or {}
+  storage.window_size[name] = storage.window_size[name] or {}
+  storage.window_size[name][p.index] = i ~= TODAY and i or nil
+  if name == NAME then return panel.refresh() end
+  local ok, err = pcall(apply_size, p, name)
+  if not ok then panel.gui_error(p, err) end
 end
 
 -- A window with something the serf looked up for this player (its in-game wiki): a title and text they can scroll,
@@ -339,18 +571,66 @@ function panel.show_note(p, title, text)
   local pad = bar.add { type = "label", caption = "" }
   pad.style.horizontally_stretchable = true
   pad.drag_target = f
+  size_buttons(bar, NOTE)
   bar.add { type = "button", name = NOTE .. "_close", caption = "Close" }
-  local box = f.add { type = "text-box", text = text }
+  local box = f.add { type = "text-box", name = NOTE_TEXT, text = text }
   box.read_only = true
   box.word_wrap = true
-  box.style.width = 480
-  box.style.height = 320
-  f.auto_center = true
+  local size = size_of(p, NOTE)
+  box.style.width = size.width
+  box.style.height = size.height
+  place_window(p, f)
+end
+
+-- The minimise button: collapse the main panel to its title bar and summary line where it stands, or bring it back
+-- up (at the spot it was dragged to, at its size). Only this player's panel changes.
+function panel.minimise(p)
+  storage.panel_min = storage.panel_min or {}
+  storage.panel_min[p.index] = not minimised(p) or nil
+  panel.refresh()
 end
 
 function panel.toggle(player)
   storage.panel_hidden = storage.panel_hidden or {}
   storage.panel_hidden[player.index] = not storage.panel_hidden[player.index]
+  panel.refresh()
+end
+
+-- /crew-panel [hide|show|reset]: no argument shows or hides it as before; reset puts it back at its first spot and
+-- size and shows it, and sends the Tasks and note windows back to centred at today's sizes (an open one now, a closed
+-- one when it next opens).
+function panel.command(player, param)
+  storage.panel_hidden = storage.panel_hidden or {}
+  local arg = tostring(param or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+  if arg == "" then return panel.toggle(player) end
+  if arg == "hide" then
+    storage.panel_hidden[player.index] = true
+  elseif arg == "show" then
+    storage.panel_hidden[player.index] = nil
+  elseif arg == "reset" then
+    storage.panel_hidden[player.index] = nil
+    if storage.panel_min then storage.panel_min[player.index] = nil end
+    spots()[player.index] = nil
+    local f = player.gui.screen[NAME]
+    if f then f.destroy() end
+    for name in pairs(SIZES) do
+      if storage.window_size and storage.window_size[name] then storage.window_size[name][player.index] = nil end
+    end
+    for name in pairs(WINDOWS) do
+      window_spots(name)[player.index] = nil
+      local w = player.gui.screen[name]
+      if w then
+        w.auto_center = true
+        local ok, err = pcall(apply_size, player, name)
+        if not ok then panel.gui_error(player, err) end
+      end
+    end
+  else
+    player.print("[serf] /crew-panel shows or hides the serf panel. /crew-panel hide, /crew-panel show, or "
+      .. "/crew-panel reset to put it back where it first appeared at its first size (and the Tasks and note windows "
+      .. "back in the middle at their first sizes).")
+    return
+  end
   panel.refresh()
 end
 
