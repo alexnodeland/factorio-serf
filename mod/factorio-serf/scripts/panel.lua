@@ -113,7 +113,7 @@ end
 -- Where the main panel lives. It floats in gui.screen, where the player can drag it by its title bar, unless they
 -- turned on the per-player setting that docks it on the left as before (gui.left, which Factorio pins to the left
 -- edge). Its spot is kept per player in storage, so it survives the panel being destroyed (hidden, no serf shown,
--- docking) and saves. Martin, 17 Dec: "its kinda in the way".
+-- docking) and saves. A player, 17 Dec: "its kinda in the way".
 local DOCKED = "factorio-serf-panel-docked"
 
 local function docked(p)
@@ -193,7 +193,7 @@ end
 
 -- Minimised: the main panel collapsed to its title bar and one summary line ("2 serfs: 1 busy, 1 needs you"), with
 -- no serf strips and no Tasks button. Per player in storage, so it survives the panel being destroyed (hidden, no serf
--- shown, docking) and saves; /crew-panel reset expands it. Martin, 17 Dec: "it needs a minimise button", "and a
+-- shown, docking) and saves; /crew-panel reset expands it. A player, 17 Dec: "it needs a minimise button", "and a
 -- maximise thing too", "like to bring it back up": one button that flips between the two.
 local MINIMISE = NAME .. "_minimise"
 
