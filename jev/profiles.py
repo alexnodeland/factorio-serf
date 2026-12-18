@@ -11,7 +11,11 @@ A profile file: a one-line summary, a blank line, then the instructions.
 
 In game chat (Actor._profile_command, the owner only): "@miner profile builder", "@miner profile" (which one),
 "@miner profile none", "@serf profiles", "@serf profile show builder", "@serf profile new guard: <instructions>",
-"@serf profile edit guard: <instructions>", "@serf profile delete guard". Built in: builder, miner, defender, ops.
+"@serf profile edit guard: <instructions>", "@serf profile delete guard". Built in: builder, miner, defender,
+gunner, ops.
+
+A serf with the gunner profile also runs the turret watch in code (jev/actor.py Actor.turret_watch_once). Its settings
+("@gunner set ammo 20", "@gunner watch off") are kept by serf name in the same folder's turret_watch.json.
 """
 from __future__ import annotations
 
@@ -155,6 +159,49 @@ def role_text(p: Profile | None) -> str:
         return ""
     return (f"\n\nYour role: the \"{p.name}\" profile, chosen by your player. It shapes how you plan and what you "
             "favour on your own; it never stops you doing what your player asks.\n" + p.text)
+
+
+# ---------------------------------------------------------------------- the gunner's turret watch
+WATCH_DEFAULTS = {"ammo": 10, "on": True}  # magazines a turret should hold at least; the watch runs
+
+
+def _watch_file() -> Path:
+    return config_dir() / "turret_watch.json"
+
+
+def _watch_all() -> dict:
+    try:
+        d = json.loads(_watch_file().read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def watch_settings(serf: str) -> dict:
+    """A serf's turret watch settings ({"ammo": threshold, "on": bool}), the defaults for anything not set."""
+    mine = _watch_all().get(serf)
+    out = dict(WATCH_DEFAULTS)
+    if isinstance(mine, dict):
+        a = mine.get("ammo")
+        if isinstance(a, int) and not isinstance(a, bool) and 1 <= a <= 200:
+            out["ammo"] = a
+        if isinstance(mine.get("on"), bool):
+            out["on"] = mine["on"]
+    return out
+
+
+def set_watch(serf: str, **kw) -> None:
+    """Keep a serf's changed turret watch settings (ammo=N, on=bool) for the next session."""
+    d = _watch_all()
+    mine = d.get(serf) if isinstance(d.get(serf), dict) else {}
+    mine.update({k: v for k, v in kw.items() if k in WATCH_DEFAULTS})
+    d[serf] = mine
+    f = _watch_file()
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(d, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError:
+        pass  # (the actor still has them for this session)
 
 
 # ---------------------------------------------------------------------- chat

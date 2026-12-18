@@ -2995,9 +2995,111 @@ return true""")
         await _dump_tags_off(L)
         await _mall_cleanup(L, X0, Y0)
 
+
+# ---------------------------------------------------------------------------- stage 15: the gunner's turret watch
+async def _gunner_counts(L: Live, x0: int, y0: int) -> list:
+    """[magazines in the turret at x0+20, in the one at x0+28, in the ammo chest, held by the serf (every inventory)]."""
+    got = await L.ev(f"""local s = game.surfaces.nauvis
+local function n(name, x, y)
+  local e = s.find_entities_filtered {{ name = name, position = {{ x, y }}, radius = 1.2 }}[1]
+  return e and e.get_item_count('firearm-magazine') or -1
+end
+return {{ n('gun-turret', {x0} + 20, {y0}), n('gun-turret', {x0} + 28, {y0}), n('iron-chest', {x0} + 5.5, {y0} + 0.5),
+  storage.agents['serf'].char.get_item_count('firearm-magazine') }}""")
+    return [int(v) for v in got]
+
+
+async def _gunner_cleanup(L: Live, x0: int, y0: int):
+    """Take the fixture away (the turrets and the ammo chest) and empty the serf's pockets and gun slots."""
+    await L.ev(f"""local s = game.surfaces.nauvis
+for _, e in pairs(s.find_entities_filtered {{ area = {{ {{ {x0} - 6, {y0} - 8 }}, {{ {x0} + 40, {y0} + 8 }} }},
+  name = {{ 'gun-turret', 'iron-chest' }} }}) do e.destroy() end
+local c = storage.agents['serf'].char
+c.get_main_inventory().clear()
+local ammo = c.get_inventory(defines.inventory.character_ammo)
+if ammo then ammo.clear() end
+return true""")
+
+
+async def chk_gunner_watch(L: Live, state: dict):
+    """Stage 15: a serf with the built-in gunner profile, two gun turrets low on magazines (2 and none) and an iron chest
+    of 200 magazines. One watch pass loads both to the threshold (10) or more from the chest, with no planner request;
+    a second pass with both full makes no planner request and leaves the chest's count unchanged. Magazines the serf
+    takes go to its gun's ammo slot, which the mod's `self` op doesn't report (the first run of this check: the watch
+    loaded nothing and took 38 more magazines every pass)."""
+    import os
+    import tempfile
+    from jev import profiles
+    from jev.actor import Actor
+    g = L.g
+    X0, Y0 = -3000, 6000
+
+    class Planner:  # a recorder: the watch must never ask it
+        def __init__(self):
+            self.asked, self.busy, self.current, self.role, self.effort, self.tools = [], False, None, "", None, {}
+
+        def ask(self, req):
+            self.asked.append(req)
+
+        def set_model(self, m):
+            pass
+
+        async def stop(self):
+            pass
+    old = os.environ.get("FACTORIO_SERF_CONFIG")
+    os.environ["FACTORIO_SERF_CONFIG"] = tempfile.mkdtemp(prefix="serf-config-")  # no one's own serf profiles
+    try:
+        await _mall_strip(L, X0, Y0, 40)
+        # the rest of the map out of the way: every other gun turret of ours full, no gun turret ghosts (the watch
+        # covers the whole planet)
+        others = await L.ev(f"""local s, f = game.surfaces.nauvis, game.forces.player
+local n = 0
+for _, e in pairs(s.find_entities_filtered {{ name = 'gun-turret', force = f }}) do
+  e.insert {{ name = 'firearm-magazine', count = 50 }} n = n + 1
+end
+for _, e in pairs(s.find_entities_filtered {{ ghost_name = 'gun-turret', force = f }}) do e.destroy() end
+s.create_entity {{ name = 'gun-turret', position = {{ {X0} + 20, {Y0} }}, force = f }}.insert {{ name = 'firearm-magazine', count = 2 }}
+s.create_entity {{ name = 'gun-turret', position = {{ {X0} + 28, {Y0} }}, force = f }}
+s.create_entity {{ name = 'iron-chest', position = {{ {X0} + 5.5, {Y0} + 0.5 }}, force = f }}.insert {{ name = 'firearm-magazine', count = 200 }}
+local c = storage.agents['serf'].char
+c.teleport({{ {X0} + 0.5, {Y0} + 0.5 }}, s)
+c.get_main_inventory().clear()
+local ammo = c.get_inventory(defines.inventory.character_ammo)
+if ammo then ammo.clear() end
+return n""")
+        start = await _gunner_counts(L, X0, Y0)
+        await g.me()  # its planet, for the surface ops
+        a = Actor(g, None, Path(tempfile.mkdtemp(prefix="gunnerwatch-")), "serf", think=False)
+        a.thinker = Planner()
+        a.set_profile(profiles.load("gunner"))
+        said: list[str] = []
+
+        async def say(text, *args, **kw):
+            said.append(str(text))
+        a.say = say
+        out1 = await asyncio.wait_for(a.turret_watch_once(), 200)
+        one = await _gunner_counts(L, X0, Y0)
+        out2 = await asyncio.wait_for(a.turret_watch_once(), 60)
+        two = await _gunner_counts(L, X0, Y0)
+        check("gunnerwatch: the fixture has turrets at 2 and 0 magazines and a chest of 200",
+              start[:3] == [2, 0, 200], (start, others))
+        check("gunnerwatch: one pass loads both turrets to 10 magazines or more from the chest",
+              one[0] >= 10 and one[1] >= 10 and one[2] < 200 and out1.get("loaded") == 2, (one, out1, said))
+        check("gunnerwatch: a second pass with all full makes no planner request and the chest keeps its count",
+              two[2] == one[2] and two[:2] == one[:2] and out2.get("low") == 0 and out2.get("loaded") == 0
+              and not a.thinker.asked and not a.orders, (one, two, out2, a.thinker.asked, [o.text for o in a.orders]))
+        check("gunnerwatch: no planner request in either pass", not a.thinker.asked and not a.orders,
+              (a.thinker.asked, [o.text for o in a.orders]))
+    finally:
+        if old is None:
+            os.environ.pop("FACTORIO_SERF_CONFIG", None)
+        else:
+            os.environ["FACTORIO_SERF_CONFIG"] = old
+        await _gunner_cleanup(L, X0, Y0)
+
 CHECKS = {"mod041": chk_mod041, "escaperock": chk_escape_rocks, "progress": chk_progress, "ghosts": chk_ghost_dedup, "boilers": chk_boilers, "queue": chk_queue,
           "abort": chk_abort, "escape": chk_escape, "launch": chk_launch, "pocket": chk_full_pocket, "orphan": chk_orphan, "stall": chk_craft_stall, "positional": chk_positional, "contents": chk_mine_contents, "routewhy": chk_route_why, "detour": chk_route_detour, "routepocket": chk_route_pocket, "fetchfar": chk_fetch_far, "ugpair": chk_ug_pair, "fluidmix": chk_fluid_mix, "treeclear": chk_tree_clear, "waitresearch": chk_wait_research, "fluidports": chk_fluid_ports, "fluidports2": chk_fluid_ports2, "longcraft": chk_long_craft, "rate": chk_rate, "chunks": chk_chunks, "bus": chk_bus, "rowext": chk_row_extend, "busadopt": chk_bus_adopt, "porttaken": chk_fluid_port_taken, "beltend": chk_belt_end, "blockpipe": chk_block_pipe, "clearguard": chk_clear_guard, "clearworking": chk_clear_working, "pipegap": chk_pipe_gap, "auditlacks": chk_audit_lacks, "endref": chk_end_ref, "splitstart": chk_split_start, "powerbig": chk_power_big, "oreleft": chk_ore_left, "busfeed": chk_bus_feed, "tapopp": chk_tap_opposite, "pipes": chk_fluid_trace, "longpipe": chk_long_pipe, "supply": chk_supply, "supplyfar": chk_supply_far, "supplysilo": chk_supply_silo, "supplylines": chk_supply_lines, "supplylds": chk_supply_lds, "supplywalled": chk_supply_walled, "leavejoin": chk_leave_join, "capture": chk_capture, "hop": chk_hop, "learn": chk_learn, "storagefilter": chk_storage_filter, "board": chk_board, "tags": chk_tags, "sweep": chk_sweep, "request": chk_request, "requestwalk": chk_request_walk, "stockbots": chk_stock_bots, "fetchplanet": chk_fetch_planet, "wood": chk_wood, "escapemach": chk_escape_machines, "drillore": chk_drill_ore, "mallfar": chk_mall_far, "mallpart": chk_mall_part, "mallplanner": chk_mall_planner, "mallwait": chk_mall_wait, "beltfar": chk_belt_far, "beltnone": chk_belt_none,
-          "pickmarked": chk_pick_marked, "dumptidy": chk_dump_tidy}
+          "pickmarked": chk_pick_marked, "dumptidy": chk_dump_tidy, "gunnerwatch": chk_gunner_watch}
 
 
 async def main() -> int:

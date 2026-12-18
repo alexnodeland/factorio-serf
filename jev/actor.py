@@ -167,6 +167,31 @@ def parse_settings(msg: str) -> tuple[str, str] | None:
     return None
 
 
+def parse_watch(msg: str) -> tuple[str, str] | None:
+    """The owner's turret watch line for a gunner ("@gunner set ammo 20", "@gunner watch off", "@gunner watch on",
+    "@gunner watch") as (what, value): ("ammo", "20"), ("watch", "off" | "on" | ""). None for anything else."""
+    text = re.sub(r"@\S+", "", msg).strip().lower()
+    if len(text) > 40:
+        return None
+    m = re.fullmatch(r"(?:set\s+)?(?:the\s+)?(?:turret\s+)?ammo(?:\s+(?:threshold|level|minimum))?(?:\s+(?:to|at))?\s+"
+                     r"(-?\d{1,6})(?:\s+(?:magazines?|mags?))?\W*", text)
+    if m:
+        return "ammo", m.group(1)
+    m = re.fullmatch(r"(?:turret\s+)?watch(?:\s+(off|on|pause|resume|stop|start))?\W*", text)
+    if m:
+        w = m.group(1) or ""
+        return "watch", {"pause": "off", "stop": "off", "resume": "on", "start": "on"}.get(w, w)
+    return None
+
+
+# the gunner's turret watch (Actor.turret_watch_once): gun turret magazines, best first; turrets of the ammo-turret
+# type that take other ammo (rockets, railgun) aren't watched
+AMMO = ("uranium-rounds-magazine", "piercing-rounds-magazine", "firearm-magazine")
+NOT_GUN = {"rocket-turret", "railgun-turret"}
+TURRET_WATCH_EVERY = 40.0  # at most this often: every watch tick (45 s) while the gunner is idle
+OLD_MOD_REACH = 96  # an older mod (no turrets op): scan's limit around the gunner, plus the turrets it loaded before
+
+
 # "@serf help": what a player can say to their serfs, in chat (the mod's "/serf help" covers the /serf commands and
 # points here, so this list grows with the app and needs no new mod).
 HELP = (
@@ -175,7 +200,7 @@ HELP = (
     "when messaging allows). stop drops everything; @<name> cancel #3 drops one order. @serf catch 20 fish (or go "
     "fishing) catches raw fish at the nearest water.",
     "serfs: /serf add [name] [model] [profile] brings in one more (/serf add bob sonnet builder; named builder, "
-    "miner, defender or ops, it takes that role); /serf "
+    "miner, defender, gunner or ops, it takes that role); /serf "
     "remove [name] sends one away (you get its items); /serf leave or join [name]; /serf tasks (Ctrl+Shift+J) shows "
     "what each is doing; /serf list; /serf learn [name] teaches the blueprint you hold.",
     "profiles: @serf profiles lists them; @<name> profile <profile> gives a serf a role (profile none clears it); "
@@ -185,7 +210,10 @@ HELP = (
     "anyone lets other players and their serfs ask too, after your own orders; off stops it. @serf messaging says "
     "which it is.",
     "settings: @serf settings; @serf set effort low|medium|high|max; @serf use opus|sonnet|haiku|fable (the planner); "
-    "@serf set quick <model> (quick reads). A line starting with ! is a note for the developers.",
+    "@serf set quick <model> (quick reads). A line starting with ! is a note for the developers. "
+    "gunner: a serf with the gunner profile keeps the gun turrets loaded from storage by itself while it's idle; "
+    "@<gunner> set ammo 20 sets how many magazines each should hold (10 by default); @<gunner> watch off / on pauses "
+    "and resumes it.",
 )
 # "@all", "@mine", "@team" (whole words): every one of the speaker's own serfs (jev/team.py route)
 CREW = re.compile(r"@(?:all|mine|team)\b", re.I)
@@ -409,6 +437,14 @@ class Actor(FastPaths):
         # running order were lost every time)
         self.orders_path: Path | None = None
         self._orders_saved = None
+        # the gunner's turret watch (turret_watch_once): its settings by serf name (jev/profiles.py), the turrets it
+        # loaded (an older mod's watch looks at them too), and what it said or asked for already
+        ws = profiles.watch_settings(name)
+        self.turret_ammo, self.turret_watch_on = int(ws["ammo"]), bool(ws["on"])
+        self.turrets_known: list[tuple] = []  # (surface, x, y) of turrets it loaded
+        self._no_ammo_said = False  # "no ammo in storage" is said once, until ammo turns up again
+        self._rebuild_asked: dict[tuple, float] = {}  # (surface, x, y) of a destroyed turret -> when it asked
+        self._turret_t = 0.0  # when the last pass ran
 
     # ------------------------------------------------------------------ logging / chat
     def log(self, rec: dict) -> None:
@@ -777,8 +813,9 @@ class Actor(FastPaths):
         if not self.state_path:
             return
         try:
+            turrets = [list(x) for x in getattr(self, "turrets_known", [])]
             self.state_path.write_text(json.dumps({"fuelled": [list(x) for x in self.fuelled], "stocked": self.stocked,
-                                                   "watches": self.watches}, default=str))
+                                                   "watches": self.watches, "turrets": turrets}, default=str))
         except OSError as e:
             self.log({"kind": "error", "where": "save_state", "error": repr(e)})
 
@@ -847,6 +884,7 @@ class Actor(FastPaths):
             self.fuelled = [tuple(x) for x in d.get("fuelled") or []][-40:]
             self.stocked = list(d.get("stocked") or [])[-10:]
             self.watches = [dict(w, at=tuple(w["at"])) for w in d.get("watches") or []][-12:]
+            self.turrets_known = [tuple(x) for x in d.get("turrets") or [] if len(x) == 3][-200:]
         except (OSError, ValueError, KeyError, TypeError) as e:
             self.log({"kind": "error", "where": "load_state", "error": repr(e)})
 
@@ -947,6 +985,9 @@ class Actor(FastPaths):
                 return
         addressed = named or bool(re.search(r"@serf\b", msg, re.I) or CREW.search(msg))
         if mine and owner and addressed and await self._profile_command(msg):
+            return
+        if mine and owner and parse_watch(msg) and (addressed or self._gunner_called(msg)) \
+                and await self._watch_command(msg, named):
             return
         if mine and owner and (named or re.search(r"@serf\b", msg, re.I)) and await self._team_command(msg):
             return
@@ -1744,6 +1785,14 @@ class Actor(FastPaths):
             self.save_state()
             if self._busy() or self.g.away or self.g.empty:
                 continue
+            # a gunner's turrets first: about once a minute, code only (no model call unless one was destroyed)
+            if self._gunner() and time.time() - self._turret_t >= TURRET_WATCH_EVERY:
+                try:
+                    await self.turret_watch_once()
+                except Exception as ex:  # noqa: BLE001
+                    self.log({"kind": "error", "where": "turret watch", "error": repr(ex)})
+                if self._busy():
+                    continue
             # chests a plan stocked by hand (e.g. coal for a boiler or plastic plant): top them up before they run dry
             for c in list(self.stocked):
                 if self._busy():  # an order came in: it goes first (a round of restocks can take minutes)
@@ -3293,6 +3342,304 @@ class Actor(FastPaths):
             r = await self.runner.run({"do": "refuel", "x": x, "y": y, "count": 50, "stock": 50 * len(at)})
             ok = ok and bool(r.get("ok"))
         return ok
+
+    # ------------------------------------------------------------------ the gunner's turret watch
+    # A serf with the gunner profile keeps the gun turrets loaded, in code: one pass (turret_watch_once) about once a
+    # minute while it's idle. Every turret with fewer magazines than the threshold (turret_ammo, "@gunner set ammo N")
+    # is loaded to it or more from storage, nearest first, with no model call; with all of them full a pass is one
+    # lookup. No ammo in storage is said once in chat with a map ping (never crafted). A destroyed turret (its ghost)
+    # gets one "(noticed)" rebuild order for the planner, which a player's order cancels. A player's order stops a pass
+    # at the next turret. The newer mod's `turrets` op lists every turret on the planet; on an older mod the watch
+    # covers what scan sees around the gunner (96 tiles) and the turrets it loaded before.
+    def _gunner(self) -> bool:
+        return bool(self.profile and self.profile.name == "gunner")
+
+    def _gunner_called(self, msg: str) -> bool:
+        """"@gunner ..." reaches a serf with the gunner profile, whatever its name."""
+        return self._gunner() and bool(re.search(r"@gunners?(?![\w-])", msg, re.I))
+
+    def _watch_words(self) -> str:
+        if not self.turret_watch_on:
+            return f"the turret watch is off (@{self.name} watch on resumes it)"
+        return f"I keep every gun turret at {self.turret_ammo} magazines or more"
+
+    async def _watch_command(self, msg: str, named: bool) -> bool:
+        """The owner's "@gunner set ammo 20" / "@gunner watch off|on" / "@gunner watch": changed at once, no model
+        call. A serf without the gunner profile says so when named; a line for every serf is the gunners'."""
+        what, value = parse_watch(msg) or ("", "")
+        if not what:
+            return False
+        if not self._gunner():
+            if named:
+                await self.say(f"I don't watch turrets: a serf with the gunner profile does (@{self.name} profile "
+                               "gunner makes me one)")
+            else:
+                crew = self._crew()
+                if crew[0] is self and not any(a._gunner() for a in crew):
+                    await self.say("none of my serfs watches turrets: @<serf> profile gunner gives one that job")
+            return True
+        if what == "ammo":
+            n = int(value)
+            if not 1 <= n <= 200:
+                await self.say("set ammo takes how many magazines each turret should hold, 1 to 200 (watch off "
+                               "pauses the watch)")
+                return True
+            self.turret_ammo = n
+            profiles.set_watch(self.name, ammo=n)
+        elif value:
+            self.turret_watch_on = value == "on"
+            profiles.set_watch(self.name, on=self.turret_watch_on)
+            if self.turret_watch_on:
+                self._no_ammo_said = False
+        else:
+            await self.say(f"{self._watch_words()}. @{self.name} set ammo N, @{self.name} watch off / on")
+            return True
+        self._turret_t = 0.0  # looked at again on the next idle tick
+        self.log({"kind": "turret_watch_setting", "ammo": self.turret_ammo, "on": self.turret_watch_on})
+        await self.say(f"ok, {self._watch_words()}")
+        return True
+
+    def _player_waiting(self) -> bool:
+        """A player's (or a fellow serf's) order is open: it comes before the rest of a watch pass."""
+        return any(x.status in ("new", "working", "thinking") and x.speaker != self.name for x in self.orders)
+
+    @staticmethod
+    def _turret_entry(x) -> dict | None:
+        """One turret from the mod's answer as {x, y, name, ammo: {magazine: n}, have, ghost}; None for what isn't a
+        gun turret (a rocket or railgun turret, or one holding ammo that isn't a magazine) or isn't readable."""
+        try:
+            px, py = float(x["p"][0]), float(x["p"][1])
+        except (KeyError, TypeError, ValueError, IndexError):
+            return None
+        name = str(x.get("name") or "gun-turret")
+        if name in NOT_GUN:
+            return None
+        ammo: dict[str, int] = {}
+        raw = x.get("ammo")
+        for k, v in (raw.items() if isinstance(raw, dict) else ()):
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                continue
+            base = str(k).split("@")[0]  # (quality: "firearm-magazine@rare")
+            ammo[base] = ammo.get(base, 0) + max(0, n)
+        if ammo and not any(k in AMMO for k in ammo):
+            return None
+        return {"x": px, "y": py, "name": name, "ammo": ammo, "have": sum(ammo.values()), "ghost": bool(x.get("ghost"))}
+
+    async def _turrets(self) -> list[dict]:
+        """Every gun turret the watch looks after, with its magazines (ghosts of destroyed ones too)."""
+        if "turrets" in await self.runner.features():
+            try:
+                r = await self.g.call("turrets", agent=self.name)
+                raw = r.get("turrets") if isinstance(r, dict) else None
+                if isinstance(raw, list):
+                    return [t for t in (self._turret_entry(x) for x in raw if isinstance(x, dict)) if t]
+            except Exception as e:  # noqa: BLE001
+                self.log({"kind": "error", "where": "turrets", "error": repr(e)[:200]})
+        return await self._turrets_near()
+
+    async def _turrets_near(self) -> list[dict]:
+        """An older mod (no turrets op): the gun turrets scan sees within 96 tiles of the gunner, and the ones it
+        loaded before, each read with inspect."""
+        me = await self.g.me()
+        pos = me.get("position") or [0, 0]
+        surface = me.get("surface") or getattr(self.g, "surface", None)
+        found: dict[tuple, dict] = {}
+        sc = await self.g.scan(center=(float(pos[0]), float(pos[1])), radius=OLD_MOD_REACH)
+        for e in (sc.get("ents") if isinstance(sc, dict) else None) or []:
+            if e.get("t") != "ammo-turret" or e.get("n") in NOT_GUN or e.get("x") is None or e.get("y") is None:
+                continue
+            x, y = float(e["x"]), float(e["y"])
+            found[(round(x, 1), round(y, 1))] = {"x": x, "y": y, "name": str(e.get("n")), "ghost": bool(e.get("ghost"))}
+        for s, x, y in list(self.turrets_known):
+            if s == surface and (round(x, 1), round(y, 1)) not in found:
+                found[(round(x, 1), round(y, 1))] = {"x": x, "y": y, "name": "gun-turret", "ghost": False,
+                                                     "known": True}
+        out = []
+        for t in list(found.values())[:80]:
+            if t["ghost"]:
+                out.append({**t, "ammo": {}, "have": 0})
+                continue
+            try:
+                r = await self.g.call("inspect", agent=self.name, position=[t["x"], t["y"]], radius=0.9)
+            except Exception as e:  # noqa: BLE001
+                self.log({"kind": "error", "where": "turret inspect", "error": repr(e)[:200]})
+                continue
+            ents = [e for e in (r.get("entities") if isinstance(r, dict) else None) or []
+                    if isinstance(e, dict) and e.get("type") == "ammo-turret"]
+            if not ents:
+                if t.get("known"):  # gone (an older mod shows no ghost this far off)
+                    self.turrets_known = [k for k in self.turrets_known if not (
+                        k[0] == surface and abs(k[1] - t["x"]) < 1 and abs(k[2] - t["y"]) < 1)]
+                continue
+            e = ents[0]
+            ammo: dict = {}
+            for inv in e.get("inventories") or []:
+                for k, v in (inv.items() if isinstance(inv, dict) else ()):
+                    if isinstance(v, (int, float)):
+                        ammo[k] = ammo.get(k, 0) + int(v)
+            entry = self._turret_entry({"p": e.get("p") or [t["x"], t["y"]], "name": e.get("n"), "ammo": ammo})
+            if entry:
+                out.append(entry)
+        return out
+
+    async def turret_watch_once(self) -> dict:
+        """One pass of the gunner's turret watch (see above). What it did: turrets, low, loaded, ghosts, stopped."""
+        out = {"turrets": 0, "low": 0, "loaded": 0, "ghosts": 0, "stopped": False}
+        self._turret_t = time.time()
+        if not self._gunner() or not self.turret_watch_on or getattr(self.g, "away", False):
+            return out
+        turrets = await self._turrets()
+        thr = int(self.turret_ammo)
+        low = [t for t in turrets if not t["ghost"] and t["have"] < thr]
+        ghosts = [t for t in turrets if t["ghost"]]
+        out.update(turrets=len(turrets) - len(ghosts), low=len(low), ghosts=len(ghosts))
+        if not low and not ghosts:
+            return out
+        me = await self.g.me()
+        surface = me.get("surface") or getattr(self.g, "surface", None)
+        if low:
+            await self._reload(low, thr, me, surface, out)
+        if ghosts and not out["stopped"]:
+            self._ask_rebuild(ghosts, surface)
+        self.log({"kind": "turret_watch", **out})
+        return out
+
+    async def _reload(self, low: list[dict], thr: int, me: dict, surface, out: dict) -> None:
+        """Load the low turrets from the pockets and storage (never crafted, never from another turret), nearest
+        first. Each gets the threshold first; what's left brings it up to twice that."""
+        at = me.get("position") or [0, 0]
+        pocket = {k: int(v) for k, v in (me.get("inventory") or {}).items() if isinstance(v, (int, float))}
+        self.runner.inventory = dict(pocket)
+        try:
+            src = await self.g.call("sources", x=float(at[0]), y=float(at[1]), radius=1500, items=list(AMMO), limit=10)
+        except Exception as e:  # noqa: BLE001
+            self.log({"kind": "error", "where": "turret ammo sources", "error": repr(e)[:200]})
+            src = {}
+        sources = (src.get("sources") if isinstance(src, dict) else None) or {}
+        totals = (src.get("totals") if isinstance(src, dict) else None) or {}
+        left = {a: pocket.get(a, 0) + int(totals.get(a) or 0) for a in AMMO}
+        # the round, nearest first from where the gunner stands
+        route, here, todo = [], (float(at[0]), float(at[1])), list(low)
+        while todo:
+            t = min(todo, key=lambda t: math.hypot(t["x"] - here[0], t["y"] - here[1]))
+            todo.remove(t)
+            route.append(t)
+            here = (t["x"], t["y"])
+        plan: list[list] = []  # [turret, item, count]
+        for t in route:  # the threshold for every turret first
+            own = max(t["ammo"], key=t["ammo"].get) if t["ammo"] else None
+            item = own if own in AMMO and left.get(own, 0) > 0 else next((a for a in AMMO if left[a] > 0), None)
+            n = min(thr - t["have"], left.get(item, 0)) if item else 0
+            if n > 0:
+                left[item] -= n
+            plan.append([t, item, n])
+        for p in plan:  # then up to twice that, while there's ammo to spare
+            t, item, n = p
+            if item:
+                more = min(max(0, min(2 * thr, 200) - t["have"] - n), left[item])
+                left[item] -= more
+                p[2] = n + more
+        short = [t for t, _, n in plan if t["have"] + n < thr]  # (still under the threshold after this pass)
+        if short:
+            if not self._no_ammo_said:
+                self._no_ammo_said = True
+                t = short[0]
+                none = all(n <= 0 for _, _, n in plan)
+                await self.say(("no ammo in storage for the gun turrets: " if none else
+                                "not enough ammo in storage for every gun turret: ")
+                               + f"{len(short)} {'stays' if len(short) == 1 else 'stay'} low on magazines, nearest at "
+                               f"[gps={t['x']:g},{t['y']:g}]. I don't craft ammo: fill an ammo chest and I'll "
+                               "load them")
+            if all(n <= 0 for _, _, n in plan):
+                return
+        else:
+            self._no_ammo_said = False
+        # fetch what the pockets lack, from storage, nearest chest first
+        need: dict[str, int] = {}
+        for _, item, n in plan:
+            if item and n > 0:
+                need[item] = need.get(item, 0) + n
+        for item, n in need.items():
+            want = n - pocket.get(item, 0)
+            if want <= 0:
+                continue
+            if self._player_waiting():
+                out["stopped"] = True
+                return
+            holders = []
+            for s in sources.get(item) or []:
+                try:
+                    holders.append((float(s["p"][0]), float(s["p"][1]), int(s.get("n") or 0)))
+                except (KeyError, TypeError, ValueError, IndexError):
+                    continue
+            # taken holder by holder, counted from each take's own reply: magazines land in the gun's ammo slot,
+            # which `self` (main inventory only) doesn't show, so the inventory can't count them (Runner._take_from
+            # would see 0 and go on to take `want` from every holder)
+            got = 0
+            for x, y, k in holders:
+                if got >= want:
+                    break
+                r = await self.runner._act({"op": "take", "x": x, "y": y, "item": item, "count": min(k, want - got)},
+                                           timeout=180)
+                took = r.get("taken") if isinstance(r.get("taken"), dict) else None
+                if took is not None:
+                    got += max(0, int(took.get(item) or 0))
+                else:
+                    m = re.search(r"\btook (\d+)", str(r.get("msg") or ""))  # (a take of one item: its count)
+                    got += int(m.group(1)) if m and r.get("ok") else 0
+                if r.get("cancelled"):
+                    break
+            pocket[item] = pocket.get(item, 0) + got
+        for t, item, n in plan:
+            if not item or n <= 0:
+                continue
+            if self._player_waiting():  # a player's order: it goes first, the rest wait for the next pass
+                out["stopped"] = True
+                break
+            # (no cap by `pocket` here: it's the main inventory only, and the magazines sit in the gun's ammo slot;
+            # the mod's insert counts every inventory of the serf and inserts what it holds)
+            r = await self.runner._act({"op": "insert", "x": t["x"], "y": t["y"], "item": item, "count": n},
+                                       timeout=120)
+            if not r.get("ok"):
+                self.log({"kind": "turret_load", "at": [t["x"], t["y"]], "item": item, "n": n, "ok": False,
+                          "msg": str(r.get("msg"))[:200]})
+                continue
+            pocket[item] = pocket.get(item, 0) - n
+            out["loaded"] += 1
+            key = (surface, t["x"], t["y"])
+            if key not in self.turrets_known:
+                self.turrets_known = (self.turrets_known + [key])[-200:]
+        if out["loaded"] and time.time() - getattr(self, "_loaded_said_t", 0) > 600:
+            self._loaded_said_t = time.time()  # (said at most every 10 minutes: an attack empties them often)
+            await self.say(f"loaded {out['loaded']} gun turret{'s' if out['loaded'] != 1 else ''} with magazines")
+
+    def _ask_rebuild(self, ghosts: list[dict], surface) -> None:
+        """One "(noticed)" order for the planner to rebuild destroyed turrets (their ghosts), not while one is open,
+        and the same spot again only after 30 minutes. A player's order cancels it (_chat_order)."""
+        if any(o.status in ("new", "working", "thinking") and o.speaker == self.name
+               and o.text.startswith("(noticed) rebuild") for o in self.orders):
+            return
+        now = time.time()
+        fresh = [g for g in ghosts if now - self._rebuild_asked.get((surface, round(g["x"], 1), round(g["y"], 1)),
+                                                                     -1e18) > 1800]
+        if not fresh:
+            return
+        for g in fresh:
+            self._rebuild_asked[(surface, round(g["x"], 1), round(g["y"], 1))] = now
+        many = len(fresh) > 1
+        where = " ".join(f"[gps={g['x']:g},{g['y']:g}]" for g in fresh[:6]) + (
+            f" and {len(fresh) - 6} more" if len(fresh) > 6 else "")
+        text = (f"(noticed) rebuild the destroyed gun turret{'s' if many else ''} at {where}: "
+                f"{'their ghosts mark' if many else 'its ghost marks'} the spot. Build {'them' if many else 'it'} "
+                f"from storage and load {'them' if many else 'it'} with at least {self.turret_ammo} magazines. Stay "
+                "away while biters are attacking there.")
+        o = Order(self.next_id, text, self.name, "plan", [])
+        self.next_id += 1
+        self.orders.append(o)
+        self.log({"kind": "turret_rebuild", "order": o.id, "at": [[g["x"], g["y"]] for g in fresh]})
+        self.wake.set()
 
     def parse_items(self, text: str) -> list[tuple[str, int]]:
         """'20 inserters and 50 transport belts' -> [(inserter, 20), (transport-belt, 50)]."""

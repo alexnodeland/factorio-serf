@@ -191,9 +191,10 @@ another in chat reaches only the players. When your setting turns another player
 privately in chat, once an hour per player.
 
 **Profiles** give a serf a role: instructions its planner reads alongside its own, like a system prompt. A profile
-shapes how a serf plans and what it favours; it never makes one turn down an order. Four are built in: `builder`,
-`miner`, `defender` (turrets, walls, ammo and the research behind them) and `ops` (looks at the whole base, finds what
-holds it back, and hands each fix to the serf that suits it). A serf named like a profile starts with
+shapes how a serf plans and what it favours; it never makes one turn down an order. Five are built in: `builder`,
+`miner`, `defender` (turrets, walls, ammo and the research behind them), `gunner` (keeps the gun turrets loaded and
+rebuilds destroyed ones; see below) and `ops` (looks at the whole base, finds what holds it back, and hands each fix to
+the serf that suits it). A serf named like a profile starts with
 it (`/serf add defender`), and each keeps the profile you gave it when you restart the app. You can also name the
 profile and the model as you add one: `/serf add bob builder`, `/serf add bob sonnet`, or `/serf add bob sonnet
 builder` (either order, any case). A model word (`opus`, `sonnet`, `haiku`, `fable`) is always the model; with none,
@@ -211,6 +212,24 @@ extra words.
 | read one | `@serf profile show defender` |
 | make your own, or change it | `@serf profile new guard: Keep the north wall's turrets loaded...`, `@serf profile edit guard: ...` |
 | delete yours | `@serf profile delete guard` |
+
+**The gunner's turret watch:** a serf with the `gunner` profile checks every gun turret about once a minute while
+it's idle, in code, with no model call. Each turret holding fewer magazines than the threshold (10 by default) is loaded
+to it or more from storage, nearest first, with the kind of magazine it already holds (else the best in storage). It
+never crafts ammo or takes it from another turret: with none in storage it says so once in chat, with a map ping to a
+low turret. A destroyed turret (its ghost) gets one rebuild order for the planner, which any order of yours cancels, and
+an order of yours stops a round at the next turret. With every turret full, a check is one lookup. It needs serf mod
+0.4.6 to see every turret on the planet; with an older mod it covers the turrets within 96 tiles of the gunner and the
+ones it has loaded before.
+
+| | in chat |
+|---|---|
+| how many magazines each turret should hold | `@gunner set ammo 20` |
+| pause the watch, resume it | `@gunner watch off`, `@gunner watch on` |
+| what it's set to | `@gunner watch` |
+
+`@gunner` is the serf's name, or any serf with the gunner profile; `@serf set ammo 20` reaches every gunner you have.
+The settings are kept by serf name in `~/.config/factorio-serf/turret_watch.json`.
 
 Your own profiles are plain text files in `~/.config/factorio-serf/profiles/` (first line: a one-line summary), kept
 for every world; one named like a built-in replaces it for you. Which serf has which is in
