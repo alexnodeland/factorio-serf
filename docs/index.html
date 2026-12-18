@@ -602,7 +602,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
         <p>Put the zip, still zipped, in Factorio's <code>mods</code> folder, and take out any other serf zip. Everyone in a game needs the same version.</p>
         <div class="dl">
           <a class="btn go" href="https://github.com/alexnodeland/factorio-serf/releases/download/mod-0.4.3/factorio-serf_0.4.3.zip">Mod 0.4.3</a>
-          <a class="btn" href="https://github.com/alexnodeland/factorio-serf/releases/tag/mod-0.4.6">0.4.6 pre-release</a>
+          <a class="btn" href="https://github.com/alexnodeland/factorio-serf/releases/tag/mod-0.4.8">0.4.8 pre-release</a>
         </div>
         <ul class="paths">
           <li>Windows: <code>%APPDATA%\Factorio\mods</code></li>
@@ -843,7 +843,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
   <h4>Joining a friend's game says the mods don't match</h4>
   <p>Use the exact zip the host uses. Factorio's sync downloads from the mod portal, which has only the original 0.4.0, so it can't fetch this mod and may switch yours off. After a sync, check that the serf mod is still on in the Mods menu.</p>
   <h4>On a Mac, looks around a busy base time out</h4>
-  <p>macOS won't send a UDP packet over 9 KB, and mods before 0.4.4 send big replies in bigger packets. The app tells you in chat when this applies. Mod 0.4.4 fixes it, and 0.4.6 includes the fix and has been tested on a Mac. Everyone in the game needs the same version. Until everyone has moved, running this in Terminal and restarting Factorio should get the replies through. It lasts until the Mac restarts.</p>
+  <p>macOS won't send a UDP packet over 9 KB, and mods before 0.4.4 send big replies in bigger packets. The app tells you in chat when this applies. Mod 0.4.4 fixes it, and the 0.4.8 pre-release includes the fix. Everyone in the game needs the same version. Until everyone has moved, running this in Terminal and restarting Factorio should get the replies through. It lasts until the Mac restarts.</p>
   <div class="copyline"><code>sudo sysctl -w net.inet.udp.maxdgram=65535</code><button class="copy" type="button">Copy</button></div>
   <h4>A friend's serfs can't reach mine</h4>
   <p>Both of you need <code>@serf messaging anyone</code>, and the friend needs this app. Serfs talking in chat don't count: they never read each other's lines.</p>

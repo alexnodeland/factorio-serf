@@ -3622,8 +3622,8 @@ def test_mall_wait_every_way():
 
 
 def test_mall_every_mall():
-    """Every mall on the planet, nearest first, at any distance (Martin's Q2: "All malls first"): no cap on how many
-    malls are looked at, and a planet with more tags than one read returns still has all its malls read (eval
+    """Every mall on the planet, nearest first, at any distance (a player's answer: "All malls first"): no cap on how
+    many malls are looked at, and a planet with more tags than one read returns still has all its malls read (eval
     defect 2, 2026-12-17)."""
     import asyncio as _a
     from jev.roletags import READ_LIMIT, RoleTags
@@ -3959,7 +3959,7 @@ def test_throwaway_answers():
         th._restart = restart
         th.ask(Request("question", "alexserf asks: gears? MARK-far", None, far="alexserf", far_owner="alex"))
         th.ask(Request("question", "alex asked in chat: furnaces? MARK-guest", None, guest="alex"))
-        th.ask(Request("question", "martin asked in chat: what's up?", None))
+        th.ask(Request("question", "sam asked in chat: what's up?", None))
         th.ask(Request("order", "ORDER-7: build smelting", 7))
         th.ask(Request("question", "bob asked in chat: BREAK MARK-guest", None, guest="bob"))
         task = _a.create_task(th._loop())
@@ -4052,7 +4052,7 @@ class _BeltWorld:
 
 
 def test_grab_reach():
-    """Hand-grabbing for an item (stage 4, Martin: "raise the radius to 128 for hand grabbing, and give it 2 mins of
+    """Hand-grabbing for an item (stage 4, a player: "raise the radius to 128 for hand grabbing, and give it 2 mins of
     grab time"): a belt up to 128 tiles off in any direction is found by searching around a ring of points (the mod
     searches 64 around each), one past that is left alone, a slow belt is grabbed from for about 2 minutes in all,
     it stops as soon as it has enough, and the only op it sends is grab."""
@@ -4344,7 +4344,7 @@ class _PickGame(_ZoneGame):
             return {"ok": False, "msg": f"nothing minable at {a['x']},{a['y']}"}
         t = hit[0]
         if not a.get("force_pickup"):
-            return {"ok": False, "msg": f"{t[0]} was built by martin; only pick it up if a human asked you to"}
+            return {"ok": False, "msg": f"{t[0]} was built by sam; only pick it up if a human asked you to"}
         if t[0] in self.refuse:
             return {"ok": False, "msg": f"can't mine {t[0]}"}
         if sum(self.inv.values()) >= self.room:

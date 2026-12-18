@@ -30,11 +30,11 @@ Every player who wants a serf does this on their own computer:
 2. Install the app (Python 3.10 or newer and [pipx](https://pipx.pypa.io)):
    `pipx install git+https://github.com/alexnodeland/factorio-serf`
 3. Download the mod from this fork's [releases](https://github.com/alexnodeland/factorio-serf/releases) (0.4.3, or
-   the 0.4.6 pre-release, tested on a Mac, for `/serf add` with a model and a profile, one-call belt lookups, the
-   turrets lookup and big replies on a Mac; the mod portal has only 0.4.0, without this fork's features) and put
-   the zip, still zipped, in Factorio's `mods` folder. Everyone in a game needs the same version. In Steam, set
-   Factorio's launch options to
-   `--enable-lua-udp 27200`.
+   the 0.4.8 pre-release for `/serf add` with a model and a profile, one-call belt lookups, the turrets lookup, big
+   replies and file replies on a Mac, and a serf panel you can move; the mod portal has only 0.4.0, without this
+   fork's features) and put the zip, still zipped, in Factorio's `mods` folder, with no other serf zip. Everyone in
+   a game needs the same zip, and "Synchronize mods with server" can't fetch it, so copy the host's in by hand. In
+   Steam, set Factorio's launch options to `--enable-lua-udp 27200`.
 4. Start Factorio and load or join a game with Serf on. Run `serf`, then type `/serf add` in the game chat.
 
 The app talks only to your own game, on your own Claude login, and drives only the serfs you added: in multiplayer
