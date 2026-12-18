@@ -5166,7 +5166,9 @@ def test_gunner_watch_words():
 
 
 class _TurretGame:
-    """A game for the turret watch: the newer mod's turrets op (or none), storage chests, take and insert."""
+    """A game for the turret watch: the newer mod's turrets op (or none), storage chests, take and insert. As in the
+    game, a gun turret has one ammo slot of one stack (100 magazines), so a different kind than it holds won't go in,
+    and the replies carry what the mod's do (`taken`, `inserted`)."""
     name, you, surface, away = "gunner", "alex", "nauvis", False
 
     def __init__(self, turrets, chests, features=("turrets",), ammo_slot=False):
@@ -5211,18 +5213,25 @@ class _TurretGame:
             c[a["item"]] -= n
             held = self.ammo if self.ammo_slot and a["item"].endswith("-magazine") else self.inv
             held[a["item"]] = held.get(a["item"], 0) + n
-            return {"ok": n > 0, "msg": f"took {n}"}
+            return {"ok": n > 0, "msg": f"took {n}", "taken": {a["item"]: n} if n else {}}
         if a["op"] == "insert":
-            t = next(t for t in self.turrets if t[0] == a["x"] and t[1] == a["y"])
+            t = next((t for t in self.turrets if t[0] == a["x"] and t[1] == a["y"]), None)
+            if t is None or getattr(self, "unreachable", None) == (a["x"], a["y"]):
+                return {"ok": False, "msg": f"no path to {a['x']},{a['y']}"}
             item = a["item"]
             n = min(int(a["count"]), self.inv.get(item, 0) + self.ammo.get(item, 0))
             if n <= 0:
                 return {"ok": False, "msg": f"no {item} in inventory"}
+            if any(v > 0 and k != item for k, v in t[2].items()):  # the one slot holds another kind
+                return {"ok": False, "msg": f"{t[4]} won't accept {item}"}
+            n = min(n, 100 - sum(t[2].values()))  # one stack
+            if n <= 0:
+                return {"ok": False, "msg": f"{t[4]} won't accept {item}"}
             main = min(n, self.inv.get(item, 0))
             self.inv[item] = self.inv.get(item, 0) - main
             self.ammo[item] = self.ammo.get(item, 0) - (n - main)
             t[2][item] = t[2].get(item, 0) + n
-            return {"ok": True, "msg": f"inserted {n}"}
+            return {"ok": True, "msg": f"inserted {n}", "inserted": n}
         return {"ok": False, "msg": "not here"}
 
 
@@ -5309,6 +5318,99 @@ def test_gunner_ammo_slot():
     ok, got = _a.run(run())
     check("gunner watch: magazines in the gun's ammo slot (not in `self`) still load the turrets; no more taken than "
           "needed from two chests; a pass with all full takes nothing", ok, got)
+
+
+def test_gunner_one_slot_and_carried():
+    """A gun turret has one ammo slot: one holding firearm magazines takes no piercing ones. With none of its own kind
+    in storage it keeps what it holds, said once, and nothing is taken; before, every pass took 17 more piercing
+    magazines into the gun's ammo slot (which `self` doesn't show) and loaded nothing. What a pass took and didn't
+    load (a player's order stopped the round, a turret out of reach) is carried, kept with the state, and loaded
+    later instead of taken again. The threshold stops at a turret's one stack."""
+    import asyncio as _a
+    import tempfile
+    from jev import profiles
+    from jev.actor import Actor, Order
+
+    fire, pierce = "firearm-magazine", "piercing-rounds-magazine"
+
+    def gunner(g):
+        a = Actor(g, None, Path(tempfile.mkdtemp()), "gunner", think=False)
+        a.set_profile(profiles.load("gunner"))
+        return a
+
+    async def run():
+        out = {}
+        # 1. firearm in the turret, only piercing in storage: four passes take nothing, one line said
+        g = _TurretGame([[10.0, 0.0, {fire: 3}, False, "gun-turret"]], {(5.0, 5.0): {pierce: 200}}, ammo_slot=True)
+        a = gunner(g)
+        for _ in range(4):
+            await a.turret_watch_once()
+        kept = [s for s in g.said if fire in s and "one kind" in s]
+        out["kept"] = (g.chests[(5.0, 5.0)][pierce], g.turrets[0][2], len(kept), len(g.said),
+                       [x["op"] for x in g.acts])
+        ok1 = (g.chests[(5.0, 5.0)][pierce] == 200 and g.turrets[0][2] == {fire: 3} and len(kept) == 1
+               and len(g.said) == 1 and not g.acts)
+        # ... and with firearm back in storage it gets firearm, and the line can come again later
+        g.chests[(6.0, 5.0)] = {fire: 30}
+        await a.turret_watch_once()
+        ok1 = ok1 and g.turrets[0][2] == {fire: 20} and not a._other_kind_said
+        # 2. a player's order after the take stops the round; the next pass loads what it carries, takes nothing
+        g = _TurretGame([[10.0, 0.0, {}, False, "gun-turret"]], {(5.0, 5.0): {fire: 200}}, ammo_slot=True)
+        a = gunner(g)
+        orig = g.run
+
+        async def run_then_order(act, **kw):
+            r = await orig(act, **kw)
+            if act["op"] == "take":
+                a.orders.append(Order(99, "build 10 stone furnaces", "alex", "plan", []))
+            return r
+        g.run = run_then_order
+        first = await a.turret_watch_once()
+        after1 = g.chests[(5.0, 5.0)][fire]
+        a.orders[-1].status = "done"
+        g.run = orig
+        state = Path(tempfile.mkdtemp()) / "state.json"
+        a.state_path = state
+        a.save_state()
+        b = gunner(g)  # (a restart: the ledger comes back with the state)
+        b.state_path = state
+        b.load_state()
+        second = await b.turret_watch_once()
+        out["stopped"] = (first, after1, dict(b.ammo_carried), g.chests[(5.0, 5.0)][fire], g.turrets[0][2], second)
+        ok2 = (first["stopped"] and first["loaded"] == 0 and after1 == 180 and g.chests[(5.0, 5.0)][fire] == 180
+               and g.turrets[0][2] == {fire: 20} and second["loaded"] == 1 and not b.ammo_carried)
+        # 3. a turret it can't reach: taken once, not again every pass
+        g = _TurretGame([[10.0, 0.0, {}, False, "gun-turret"]], {(5.0, 5.0): {fire: 200}}, ammo_slot=True)
+        g.unreachable = (10.0, 0.0)
+        a = gunner(g)
+        for _ in range(3):
+            await a.turret_watch_once()
+        out["unreachable"] = (g.chests[(5.0, 5.0)][fire], dict(a.ammo_carried))
+        ok3 = g.chests[(5.0, 5.0)][fire] == 180 and a.ammo_carried == {fire: 20}
+        # ... and a ledger that's wrong (the magazines went elsewhere) is put right by the insert's answer
+        g.unreachable = None
+        g.ammo.clear()
+        await a.turret_watch_once()
+        await a.turret_watch_once()
+        out["corrected"] = (g.chests[(5.0, 5.0)][fire], g.turrets[0][2], dict(a.ammo_carried))
+        ok3 = ok3 and g.turrets[0][2] == {fire: 20} and g.chests[(5.0, 5.0)][fire] == 160 and not a.ammo_carried
+        # 4. a threshold past one stack is refused, a kept 150 reads as 100, and the top-up stops at 100
+        g = _TurretGame([[10.0, 0.0, {}, False, "gun-turret"]], {(5.0, 5.0): {fire: 500}})
+        a = gunner(g)
+        await a._on_chat({"player": "alex", "message": "@gunner set ammo 150"})
+        refused = a.turret_ammo == 10 and "1 to 100" in g.said[-1]
+        profiles.set_watch("gunner", ammo=150)
+        kept150 = profiles.watch_settings("gunner")["ammo"] == 100
+        a.turret_ammo = 80
+        await a.turret_watch_once()
+        out["cap"] = (refused, kept150, g.turrets[0][2])
+        ok4 = refused and kept150 and g.turrets[0][2] == {fire: 100}
+        return [ok1, ok2, ok3, ok4], out
+
+    got, detail = _a.run(run())
+    check("gunner watch: one kind per turret (kept and said once, nothing taken); what it took and didn't load is "
+          "carried, kept with the state and loaded later, never taken again; a wrong count is put right; at most "
+          "one stack", all(got), (got, detail))
 
 
 if __name__ == "__main__":

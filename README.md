@@ -214,10 +214,12 @@ extra words.
 | delete yours | `@serf profile delete guard` |
 
 **The gunner's turret watch:** a serf with the `gunner` profile checks every gun turret about once a minute while
-it's idle, in code, with no model call. Each turret holding fewer magazines than the threshold (10 by default) is loaded
-to it or more from storage, nearest first, with the kind of magazine it already holds (else the best in storage). It
-never crafts ammo or takes it from another turret: with none in storage it says so once in chat, with a map ping to a
-low turret. A destroyed turret (its ghost) gets one rebuild order for the planner, which any order of yours cancels, and
+it's idle, in code, with no model call. Each turret holding fewer magazines than the threshold (10 by default, at most
+100, a turret's one stack) is loaded to it or more from storage, nearest first, with the kind of magazine it already
+holds (else the best in storage). A turret takes one kind at a time, so one holding a kind that storage has none of
+keeps it until it's used up, and the gunner says so once. It never crafts ammo or takes it from another turret: with
+none in storage it says so once in chat, with a map ping to a low turret. Magazines it took and couldn't load yet (your
+order came first, or a turret was out of reach) are loaded on a later round, not taken again. A destroyed turret (its ghost) gets one rebuild order for the planner, which any order of yours cancels, and
 an order of yours stops a round at the next turret. With every turret full, a check is one lookup. It needs serf mod
 0.4.6 to see every turret on the planet; with an older mod it covers the turrets within 96 tiles of the gunner and the
 ones it has loaded before.
