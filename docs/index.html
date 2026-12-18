@@ -710,7 +710,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
     <li><code>@all ...</code> talks to all of them too, and to one serf of each other player when messaging allows (see <a href="#messaging">Serfs talking</a>).</li>
   </ul>
   <h4>Coming and going</h4>
-  <p><code>/serf leave</code> sends one out of the game with its items, and <code>/serf join</code> brings it back next to you. <code>/serf remove</code> sends it away for good and gives you its items. <code>/serf list</code> shows who's in the world and whose they are.</p>
+  <p><code>/serf leave</code> sends one out of the game with its items, and <code>/serf join</code> brings it back next to you (so does <code>/serf add</code> with its name). <code>/serf remove</code> sends it away for good and gives you its items. <code>/serf list</code> shows who's in the world and whose they are.</p>
   <p>Hold a blueprint or a book and type <code>/serf learn</code> (or press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd>) to teach it a design it can build. <a class="see" href="#sheet" data-filter="/serf">Every /serf command</a> is in the cheat sheet.</p>
 </article>
 
@@ -1154,7 +1154,7 @@ footer p { max-width: 90ch; margin: 0 0 .6em; }
       ["/serf add bob sonnet builder", "Picks its model and profile too, in either order (mod 0.4.5)."],
       ["/serf remove [name]", "Sends yours away. You get its items."],
       ["/serf leave [name]", "It leaves the game, keeping its items."],
-      ["/serf join [name]", "It comes back next to you."],
+      ["/serf join [name]", "It comes back next to you. /serf add with its name does the same."],
       ["/serf learn [name]", "Teaches it the blueprint or book you hold."],
       ["/serf learn <name> <blueprint string>", "Teaches it a pasted blueprint."],
       ["/serf tasks", "What your serfs are doing, their steps and queues."],

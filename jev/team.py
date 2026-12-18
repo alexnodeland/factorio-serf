@@ -61,7 +61,7 @@ from . import profiles
 from .actor import CREW, HELP_LINE, MODELS, PING, Actor, names_serf, parse_settings, short_text
 from .thinker import Request
 from .game import Game, Hub, serf_name
-from .rcon import GameError
+from .rcon import GameError, RconError
 
 log = logging.getLogger(__name__)
 
@@ -268,8 +268,12 @@ class Team:
         await self.stop()
 
     def _waiting(self) -> None:
-        print(f"connected to {self.hub.you or 'your game'}'s Factorio. In the game, type /serf add to bring in your "
-              "serf.", flush=True)
+        where = f"connected to {self.hub.you or 'your game'}'s Factorio."
+        if self.away:  # (12-17: "type /serf add" here, with the serfs away, read as the way to bring one back)
+            print(f"{where} Away: {', '.join(self.away)}. In the game, /serf join <name> brings one back; /serf add "
+                  "brings in a new serf.", flush=True)
+            return
+        print(f"{where} In the game, type /serf add to bring in your serf.", flush=True)
 
     async def _tell(self, text: str) -> None:
         try:
@@ -294,6 +298,9 @@ class Team:
         model = asked if asked in MODELS else None  # "/serf add sonnet": a serf on that model
         if model:
             asked = None
+        if asked and self._away_here(asked):
+            await self._bring_back(asked, ev.get("player"))
+            return
         if asked and (asked in self.actors or asked in self.away):
             await self._tell(f"[serf] {asked} is already here.")
             return
@@ -318,6 +325,20 @@ class Team:
         if words[1:]:
             await self._tell(f"[serf] One profile per serf: {listed(words[1:])} was ignored.")
         await self._add_safely(name, ev, model, profile)
+
+    def _away_here(self, name: str) -> bool:
+        """One of this app's serfs that a player sent away: taken over away at start, or sent off since."""
+        a = self.actors.get(name)
+        return name in self.away or bool(a and a.g.away)
+
+    async def _bring_back(self, name: str, player: str | None) -> None:
+        """/serf add <name> for a serf that's away does what /serf join <name> does (12-17: it answered "already
+        here" and the serf stayed away, so nothing answered it). The mod's join sends the "joined" event the serf
+        starts (or goes on) from."""
+        try:
+            await self.hub.call("join", agent=name, player=player or self.hub.you)
+        except (GameError, RconError, asyncio.TimeoutError) as e:
+            await self._tell(f"[serf] Couldn't bring {name} back: {e}")
 
     async def _add_safely(self, name: str, ev: dict | None = None, model: str | None = None,
                           profile: profiles.Profile | None = None) -> Actor | None:
@@ -348,26 +369,47 @@ class Team:
             await self._tell(f"[serf] Couldn't bring in {name}: {e}")
             return None
         if g.away:  # sent away in an earlier session: it stays away until a player calls it back
-            print(f"{name} is away (a player sent it off); waiting for /serf join {name}", flush=True)
+            print(f"{name} is away (a player sent it off); waiting for /serf join {name} (or /serf add {name})",
+                  flush=True)
             self.away[name] = (g, asyncio.create_task(self._when_back(g, model, profile)))
             return None
         return await self._start(g, model, profile)
 
     async def _when_back(self, g: Game, model: str | None, profile: profiles.Profile | None = None) -> None:
+        hearing = asyncio.create_task(self._away_chat(g))
+        try:
+            while True:
+                ev = await g.events.get()
+                if ev.get("agent") == g.name and ev.get("type") == "joined":
+                    hearing.cancel()
+                    g.away = False
+                    self.away.pop(g.name, None)
+                    try:
+                        await self._start(g, model, profile)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:  # noqa: BLE001
+                        log.exception("starting %s failed", g.name)
+                        self.hub.drop(g)
+                        await self._tell(f"[serf] {g.name} couldn't start: {e!r}")
+                    return
+        finally:
+            hearing.cancel()
+
+    async def _away_chat(self, g: Game) -> None:
+        """Chat while a serf taken over away waits for /serf join: no actor reads it yet, so its lines piled up and
+        "@<name>" got no answer at all. The player who names it hears how to bring it back (once in 10 minutes); the
+        lines go no further."""
+        told = -1e18
         while True:
-            ev = await g.events.get()
-            if ev.get("agent") == g.name and ev.get("type") == "joined":
-                g.away = False
-                self.away.pop(g.name, None)
-                try:
-                    await self._start(g, model, profile)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:  # noqa: BLE001
-                    log.exception("starting %s failed", g.name)
-                    self.hub.drop(g)
-                    await self._tell(f"[serf] {g.name} couldn't start: {e!r}")
-                return
+            c = await g.chat.get()
+            you = self.hub.you
+            mine = not you or c.get("player") == you
+            if mine and re.search(rf"@{re.escape(g.name)}\b", str(c.get("message") or ""), re.I) \
+                    and time.time() - told >= 600:
+                told = time.time()
+                await self._tell(f"[serf] {g.name} is away: /serf join {g.name} (or /serf add {g.name}) brings it "
+                                 "back.")
 
     async def _start(self, g: Game, model: str | None, profile: profiles.Profile | None = None) -> Actor:
         a = Actor(g, self.jev, self.state / g.name, g.name, think=self.think, thinker_effort=self.effort)
