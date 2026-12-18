@@ -5011,6 +5011,57 @@ def test_poll_pace():
     check("poll pace: the Todo-List look runs fast with orders, slower without, never while the serf is away",
           busy_n > 2 * idle_n and idle_n >= 3 and away_n == 0, (busy_n, idle_n, away_n))
 
+
+def test_ctrl_c_quits():
+    """Stopping the app (12-17: with the game not answering, Ctrl-C hung and Ctrl-C again did nothing): the stop's
+    last call to the game waits briefly, and a second Ctrl-C quits at once."""
+    import asyncio as _a
+    import signal as _signal
+    import subprocess
+    import time as _time
+    from jev.game import Game
+
+    class Silent:  # a game that never answers
+        async def call(self, op, timeout=30, **kw):
+            await _a.sleep(timeout)
+            raise TimeoutError(op)
+
+    g = Game(Silent(), "dig")
+    g.STOP_WAIT = 0.2
+    t0 = _time.time()
+    _a.run(g.stop())
+    check("ctrl-c: a serf's stop waits only briefly on a game that doesn't answer", _time.time() - t0 < 1.0,
+          _time.time() - t0)
+
+    script = (
+        "import asyncio, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parent.parent)!r})\n"
+        "from jev.cli import stop_on_signals\n"
+        "async def main():\n"
+        "    stop = asyncio.Event()\n"
+        "    stop_on_signals(stop)\n"
+        "    print('ready', flush=True)\n"
+        "    await stop.wait()\n"
+        "    print('stopping', flush=True)\n"
+        "    await asyncio.sleep(60)  # a stop that hangs\n"
+        "asyncio.run(main())\n")
+    pr = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    first = pr.stdout.readline().strip()
+    pr.send_signal(_signal.SIGINT)
+    second = pr.stdout.readline().strip()
+    _time.sleep(0.3)
+    still = pr.poll() is None
+    pr.send_signal(_signal.SIGINT)
+    try:
+        code = pr.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pr.kill()
+        code = None
+    rest = pr.stdout.read()
+    check("ctrl-c: the first Ctrl-C starts a clean stop, the second quits at once",
+          (first, second, still, code) == ("ready", "stopping", True, 130) and "quitting now" in rest,
+          (first, second, still, code, rest))
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

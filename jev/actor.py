@@ -859,10 +859,12 @@ class Actor(FastPaths):
                 await t
             except BaseException:
                 pass
-        if self.thinker:
-            await self.thinker.stop()
-        if self.chat_reader:
-            await self.chat_reader.close()
+        # (each briefly: a model process that's slow to end mustn't hold up stopping the app)
+        for end in ([self.thinker.stop] if self.thinker else []) + ([self.chat_reader.close] if self.chat_reader else []):
+            try:
+                await asyncio.wait_for(end(), 5)
+            except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+                pass
 
     def _set_busy(self, busy: bool) -> None:
         now = time.time()

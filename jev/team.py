@@ -264,7 +264,7 @@ class Team:
         self._tasks += [asyncio.create_task(self._adds()), asyncio.create_task(self._removals()),
                         asyncio.create_task(self._inbound())]
         await stop.wait()
-        print("stopping...", flush=True)
+        print("stopping... (Ctrl-C again quits at once)", flush=True)
         await self.stop()
 
     def _waiting(self) -> None:
