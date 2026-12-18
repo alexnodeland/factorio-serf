@@ -163,6 +163,7 @@ def role_text(p: Profile | None) -> str:
 
 # ---------------------------------------------------------------------- the gunner's turret watch
 WATCH_DEFAULTS = {"ammo": 10, "on": True}  # magazines a turret should hold at least; the watch runs
+TURRET_HOLDS = 100  # magazines a gun turret holds: one ammo slot, and a magazine stacks to 100
 
 
 def _watch_file() -> Path:
@@ -183,8 +184,8 @@ def watch_settings(serf: str) -> dict:
     out = dict(WATCH_DEFAULTS)
     if isinstance(mine, dict):
         a = mine.get("ammo")
-        if isinstance(a, int) and not isinstance(a, bool) and 1 <= a <= 200:
-            out["ammo"] = a
+        if isinstance(a, int) and not isinstance(a, bool) and a >= 1:
+            out["ammo"] = min(a, TURRET_HOLDS)  # (up to 200 was allowed before a turret's one stack was counted)
         if isinstance(mine.get("on"), bool):
             out["on"] = mine["on"]
     return out

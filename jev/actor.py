@@ -443,6 +443,10 @@ class Actor(FastPaths):
         self.turret_ammo, self.turret_watch_on = int(ws["ammo"]), bool(ws["on"])
         self.turrets_known: list[tuple] = []  # (surface, x, y) of turrets it loaded
         self._no_ammo_said = False  # "no ammo in storage" is said once, until ammo turns up again
+        # magazines the watch took and hasn't loaded yet, by kind: they sit in the gun's ammo slot, which `self` (the
+        # main inventory) doesn't show, so without this every pass after a failed or interrupted round took them again
+        self.ammo_carried: dict[str, int] = {}
+        self._other_kind_said: set[str] = set()  # kinds it said a turret keeps (none in storage), until that's over
         self._rebuild_asked: dict[tuple, float] = {}  # (surface, x, y) of a destroyed turret -> when it asked
         self._turret_t = 0.0  # when the last pass ran
 
@@ -815,7 +819,8 @@ class Actor(FastPaths):
         try:
             turrets = [list(x) for x in getattr(self, "turrets_known", [])]
             self.state_path.write_text(json.dumps({"fuelled": [list(x) for x in self.fuelled], "stocked": self.stocked,
-                                                   "watches": self.watches, "turrets": turrets}, default=str))
+                                                   "watches": self.watches, "turrets": turrets,
+                                                   "ammo_carried": getattr(self, "ammo_carried", {})}, default=str))
         except OSError as e:
             self.log({"kind": "error", "where": "save_state", "error": repr(e)})
 
@@ -885,6 +890,9 @@ class Actor(FastPaths):
             self.stocked = list(d.get("stocked") or [])[-10:]
             self.watches = [dict(w, at=tuple(w["at"])) for w in d.get("watches") or []][-12:]
             self.turrets_known = [tuple(x) for x in d.get("turrets") or [] if len(x) == 3][-200:]
+            carried = d.get("ammo_carried")
+            self.ammo_carried = {k: int(v) for k, v in (carried.items() if isinstance(carried, dict) else ())
+                                 if k in AMMO and isinstance(v, int) and v > 0}
         except (OSError, ValueError, KeyError, TypeError) as e:
             self.log({"kind": "error", "where": "load_state", "error": repr(e)})
 
@@ -3380,9 +3388,9 @@ class Actor(FastPaths):
             return True
         if what == "ammo":
             n = int(value)
-            if not 1 <= n <= 200:
-                await self.say("set ammo takes how many magazines each turret should hold, 1 to 200 (watch off "
-                               "pauses the watch)")
+            if not 1 <= n <= profiles.TURRET_HOLDS:
+                await self.say(f"set ammo takes how many magazines each turret should hold, 1 to "
+                               f"{profiles.TURRET_HOLDS} (a gun turret holds one stack; watch off pauses the watch)")
                 return True
             self.turret_ammo = n
             profiles.set_watch(self.name, ammo=n)
@@ -3507,11 +3515,16 @@ class Actor(FastPaths):
         return out
 
     async def _reload(self, low: list[dict], thr: int, me: dict, surface, out: dict) -> None:
-        """Load the low turrets from the pockets and storage (never crafted, never from another turret), nearest
-        first. Each gets the threshold first; what's left brings it up to twice that."""
+        """Load the low turrets from what the gunner carries and from storage (never crafted, never from another
+        turret), nearest first. Each gets the threshold first; what's left brings it up to twice that, at most a full
+        slot. A gun turret has one ammo slot, so one holding a kind of magazine only takes that kind: with none of it
+        to be had it keeps what it holds, and that's said once."""
         at = me.get("position") or [0, 0]
         pocket = {k: int(v) for k, v in (me.get("inventory") or {}).items() if isinstance(v, (int, float))}
         self.runner.inventory = dict(pocket)
+        # what it carries of each kind: the main inventory (`self`), or more when the ledger says so (what it took and
+        # didn't load sits in the gun's ammo slot, which `self` doesn't show)
+        held = {a: max(pocket.get(a, 0), self.ammo_carried.get(a, 0)) for a in AMMO}
         try:
             src = await self.g.call("sources", x=float(at[0]), y=float(at[1]), radius=1500, items=list(AMMO), limit=10)
         except Exception as e:  # noqa: BLE001
@@ -3519,7 +3532,7 @@ class Actor(FastPaths):
             src = {}
         sources = (src.get("sources") if isinstance(src, dict) else None) or {}
         totals = (src.get("totals") if isinstance(src, dict) else None) or {}
-        left = {a: pocket.get(a, 0) + int(totals.get(a) or 0) for a in AMMO}
+        left = {a: held[a] + int(totals.get(a) or 0) for a in AMMO}
         # the round, nearest first from where the gunner stands
         route, here, todo = [], (float(at[0]), float(at[1])), list(low)
         while todo:
@@ -3528,19 +3541,27 @@ class Actor(FastPaths):
             route.append(t)
             here = (t["x"], t["y"])
         plan: list[list] = []  # [turret, item, count]
+        keeps: dict[str, list] = {}  # a kind there's none of -> the turrets that hold it (they keep theirs)
         for t in route:  # the threshold for every turret first
-            own = max(t["ammo"], key=t["ammo"].get) if t["ammo"] else None
-            item = own if own in AMMO and left.get(own, 0) > 0 else next((a for a in AMMO if left[a] > 0), None)
+            holds = {k: v for k, v in t["ammo"].items() if v > 0}
+            own = max(holds, key=holds.get) if holds else None
+            if own and own not in AMMO:
+                continue
+            if own and left.get(own, 0) <= 0:  # its one slot holds `own`: another kind wouldn't go in
+                keeps.setdefault(own, []).append(t)
+                continue
+            item = own or next((a for a in AMMO if left[a] > 0), None)
             n = min(thr - t["have"], left.get(item, 0)) if item else 0
             if n > 0:
                 left[item] -= n
             plan.append([t, item, n])
-        for p in plan:  # then up to twice that, while there's ammo to spare
+        for p in plan:  # then up to twice that, while there's ammo to spare (one stack is all a turret holds)
             t, item, n = p
             if item:
-                more = min(max(0, min(2 * thr, 200) - t["have"] - n), left[item])
+                more = min(max(0, min(2 * thr, profiles.TURRET_HOLDS) - t["have"] - n), left[item])
                 left[item] -= more
                 p[2] = n + more
+        await self._say_kept(keeps)
         short = [t for t, _, n in plan if t["have"] + n < thr]  # (still under the threshold after this pass)
         if short:
             if not self._no_ammo_said:
@@ -3552,17 +3573,17 @@ class Actor(FastPaths):
                                + f"{len(short)} {'stays' if len(short) == 1 else 'stay'} low on magazines, nearest at "
                                f"[gps={t['x']:g},{t['y']:g}]. I don't craft ammo: fill an ammo chest and I'll "
                                "load them")
-            if all(n <= 0 for _, _, n in plan):
-                return
         else:
             self._no_ammo_said = False
-        # fetch what the pockets lack, from storage, nearest chest first
+        if all(n <= 0 for _, _, n in plan):
+            return
+        # fetch what it doesn't carry, from storage, nearest chest first
         need: dict[str, int] = {}
         for _, item, n in plan:
             if item and n > 0:
                 need[item] = need.get(item, 0) + n
         for item, n in need.items():
-            want = n - pocket.get(item, 0)
+            want = n - held.get(item, 0)
             if want <= 0:
                 continue
             if self._player_waiting():
@@ -3574,9 +3595,8 @@ class Actor(FastPaths):
                     holders.append((float(s["p"][0]), float(s["p"][1]), int(s.get("n") or 0)))
                 except (KeyError, TypeError, ValueError, IndexError):
                     continue
-            # taken holder by holder, counted from each take's own reply: magazines land in the gun's ammo slot,
-            # which `self` (main inventory only) doesn't show, so the inventory can't count them (Runner._take_from
-            # would see 0 and go on to take `want` from every holder)
+            # taken holder by holder, counted from each take's own reply (Runner._take_from counts through `self`,
+            # which doesn't show the gun's ammo slot, so it would see 0 and go on to take `want` from every holder)
             got = 0
             for x, y, k in holders:
                 if got >= want:
@@ -3591,22 +3611,36 @@ class Actor(FastPaths):
                     got += int(m.group(1)) if m and r.get("ok") else 0
                 if r.get("cancelled"):
                     break
-            pocket[item] = pocket.get(item, 0) + got
+            held[item] = held.get(item, 0) + got
+            self.ammo_carried[item] = held[item]  # (kept until loaded: a player's order may stop the round here)
+        none_left: set[str] = set()  # kinds an insert found it carries none of: no walk to the rest with nothing
         for t, item, n in plan:
-            if not item or n <= 0:
+            if not item or n <= 0 or item in none_left:
                 continue
             if self._player_waiting():  # a player's order: it goes first, the rest wait for the next pass
                 out["stopped"] = True
                 break
-            # (no cap by `pocket` here: it's the main inventory only, and the magazines sit in the gun's ammo slot;
-            # the mod's insert counts every inventory of the serf and inserts what it holds)
+            # (the mod's insert counts every inventory of the serf, the gun's ammo slot too, and inserts what it holds)
             r = await self.runner._act({"op": "insert", "x": t["x"], "y": t["y"], "item": item, "count": n},
                                        timeout=120)
             if not r.get("ok"):
+                if f"no {item} in inventory" in str(r.get("msg")):
+                    held[item] = 0  # the ledger was wrong (a player took them, it died): it carries none
+                    self.ammo_carried.pop(item, None)
+                    none_left.add(item)
                 self.log({"kind": "turret_load", "at": [t["x"], t["y"]], "item": item, "n": n, "ok": False,
                           "msg": str(r.get("msg"))[:200]})
                 continue
-            pocket[item] = pocket.get(item, 0) - n
+            try:
+                ins = int(r.get("inserted") if r.get("inserted") is not None else n)
+            except (TypeError, ValueError):
+                ins = n
+            # (an overcount, when fewer went in because it ran out, is put right by the next "no ... in inventory")
+            held[item] = max(0, held.get(item, 0) - ins)
+            if held[item]:
+                self.ammo_carried[item] = held[item]
+            else:
+                self.ammo_carried.pop(item, None)
             out["loaded"] += 1
             key = (surface, t["x"], t["y"])
             if key not in self.turrets_known:
@@ -3614,6 +3648,21 @@ class Actor(FastPaths):
         if out["loaded"] and time.time() - getattr(self, "_loaded_said_t", 0) > 600:
             self._loaded_said_t = time.time()  # (said at most every 10 minutes: an attack empties them often)
             await self.say(f"loaded {out['loaded']} gun turret{'s' if out['loaded'] != 1 else ''} with magazines")
+
+    async def _say_kept(self, keeps: dict[str, list]) -> None:
+        """Turrets that keep a kind of magazine there's none of: a gun turret has one ammo slot, so another kind won't
+        go in (a player can't put it in either). Said once per kind, until a pass finds no turret keeping it."""
+        for kind, ts in keeps.items():
+            if kind in self._other_kind_said:
+                continue
+            self._other_kind_said.add(kind)
+            t, many = ts[0], len(ts) > 1
+            await self.say((f"{len(ts)} gun turrets hold {kind} and storage has none, nearest at " if many else
+                            f"a gun turret holds {kind} and storage has none, at ")
+                           + f"[gps={t['x']:g},{t['y']:g}]. A turret takes one kind of magazine at a time, so I'll "
+                           + ("load them with another kind once they've" if many else
+                              "load it with another kind once it has") + " used those up")
+        self._other_kind_said &= set(keeps)
 
     def _ask_rebuild(self, ghosts: list[dict], surface) -> None:
         """One "(noticed)" order for the planner to rebuild destroyed turrets (their ghosts), not while one is open,
