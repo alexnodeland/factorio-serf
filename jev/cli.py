@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 import time
@@ -86,11 +87,9 @@ async def play(a) -> None:
     log_game_lines(actor, g)
     print(f"{g.name} is in the game. Logs: {state}. Ctrl-C to stop.", flush=True)
     stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
+    stop_on_signals(stop)
     await stop.wait()
-    print("stopping...", flush=True)
+    print("stopping... (Ctrl-C again quits at once)", flush=True)
     await actor.stop()
     await g.stop()
     await jev.close()
@@ -127,15 +126,28 @@ async def play_own(a, crew) -> None:
     team = Team(hub, jev, state, think=not a.no_think, effort=a.effort, model=a.model, share=a.share, wanted=a.name,
                 note=a.note)
     stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
+    stop_on_signals(stop)
     try:
         await team.run(stop)
     finally:
         await hub.stop()
         await jev.close()
     print(f"jev: {jev.stats.as_dict()}", flush=True)
+
+
+def stop_on_signals(stop: asyncio.Event) -> None:
+    """Ctrl-C (or TERM) stops the app cleanly; a second one quits at once. (12-17: with the game not answering, the
+    clean stop waited on it, and Ctrl-C again did nothing.) The serf's model processes end with it: they are in the
+    terminal's process group, and their input closes when this process goes."""
+    loop = asyncio.get_running_loop()
+
+    def hit() -> None:
+        if stop.is_set():
+            print("quitting now", flush=True)
+            os._exit(130)
+        stop.set()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, hit)
 
 
 async def own_serf(g: Game, wanted: str | None) -> str | None:

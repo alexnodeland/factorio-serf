@@ -184,8 +184,8 @@ class Game:
                 await self._task
             except BaseException:
                 pass
-        try:
-            await self.call("cancel", agent=self.name, reason="stopped")
+        try:  # (briefly: a game that doesn't answer mustn't hold up stopping the app)
+            await self.call("cancel", timeout=self.STOP_WAIT, agent=self.name, reason="stopped")
         except Exception:
             pass
 
@@ -245,6 +245,7 @@ class Game:
             self._waiters.pop(jid, None)
             return {"id": jid, "ok": False, "msg": f"timed out after {timeout:.0f}s", "timeout": True}
 
+    STOP_WAIT = 3.0  # seconds the stop's last call to the game may take
     QUEUE_WAIT = 600.0  # longest an action waits in the mod's queue behind other jobs before giving up
     CRAFT_CAP = 18 * 60.0  # a fetch or craft still crafting runs on past its timeout up to this (the mod stops jobs at 20 min)
 
