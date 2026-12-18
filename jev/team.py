@@ -58,7 +58,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import profiles
-from .actor import CREW, HELP_LINE, MODELS, PING, Actor, names_serf, parse_settings, short_text
+from .actor import CREW, HELP_LINE, MODELS, PING, Actor, names_serf, parse_settings, parse_watch, short_text
 from .thinker import Request
 from .game import Game, Hub, serf_name
 from .rcon import GameError, RconError
@@ -141,6 +141,7 @@ class Seat:
     away: bool = False
     touched: float = 0.0  # when the owner last named it or it last spoke
     asked_ping: float = 0.0  # when it last asked for a ping (0: never)
+    profile: str = ""  # its profile's name ("" for none)
 
 
 def route(speaker: str, msg: str, owner: str | None, seats: list[Seat], now: float) -> tuple[set[str], str]:
@@ -157,9 +158,13 @@ def route(speaker: str, msg: str, owner: str | None, seats: list[Seat], now: flo
     named = {s.name for s in seats if s.name.lower() != "serf" and names_serf(msg, s.name)}
     if named:
         return named, "named"
+    if parse_watch(msg):  # "@gunner set ammo 20" with no serf called gunner: the serfs with the gunner profile
+        cast = {s.name for s in seats if s.profile == "gunner"}
+        if cast and re.search(r"@gunners?(?![\w-])", msg, re.I):
+            return cast, "profile"
     if CREW.search(msg):
         return set(names), "all"
-    if parse_settings(msg) and re.search(r"@serf\b", msg, re.I):
+    if (parse_settings(msg) or parse_watch(msg)) and re.search(r"@serf\b", msg, re.I):
         return set(names), "settings"
     here = [s for s in seats if not s.away] or seats
     if PING.fullmatch(msg):
@@ -172,12 +177,12 @@ def route(speaker: str, msg: str, owner: str | None, seats: list[Seat], now: flo
 
 def forwarded(msg: str, you: str | None) -> tuple[str, str] | None:
     """What the owner's `@all` line sends to other players' serfs: ("work", the order without its @words) or ("note",
-    a stop note), or None when nothing goes (no @all, or a line that stays the owner's own: settings, profiles, help,
-    messaging, "cancel #3", a "!" flag, a map ping, just "@all")."""
+    a stop note), or None when nothing goes (no @all, or a line that stays the owner's own: settings, the gunner's,
+    profiles, help, messaging, "cancel #3", a "!" flag, a map ping, just "@all")."""
     s = msg.strip()
     if not ALL.search(s) or s.startswith("!") or PING.fullmatch(s) or HELP_LINE.fullmatch(s):
         return None
-    if parse_settings(s) or profiles.parse_command(s):
+    if parse_settings(s) or parse_watch(s) or profiles.parse_command(s):
         return None
     text = re.sub(r"^\s*(?:@\S+[\s,:]*)*", "", s)  # the leading @words ("@all", "@all @serf")
     text = " ".join(ALL.sub(" ", text).split())
@@ -222,7 +227,8 @@ class Team:
     # ------------------------------------------------------------------ chat
     def seats(self) -> list[Seat]:
         return [Seat(n, busy(a), bool(a.g.away), max(self.touched.get(n, 0.0), a.last_said_t or 0.0),
-                     a.asked_ping[0] if a.asked_ping else 0.0) for n, a in self.actors.items()]
+                     a.asked_ping[0] if a.asked_ping else 0.0, a.profile.name if a.profile else "")
+                for n, a in self.actors.items()]
 
     def _route(self, c: dict) -> tuple[set[str], str]:
         speaker, msg = str(c.get("player") or "?"), str(c.get("message") or "")

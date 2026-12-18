@@ -3175,7 +3175,7 @@ def test_profile_store():
     try:
         builtin_files = sorted(x.name for x in pr.BUILTIN.glob("*.md"))
         names = list(pr.all_profiles())
-        r1 = (names == ["builder", "defender", "miner", "ops"]
+        r1 = (names == ["builder", "defender", "gunner", "miner", "ops"]
               and all(p.summary and p.text for p in pr.all_profiles().values()))
         g = pr.save("guard", "Keep the turrets on the north wall fed. Walls first.")
         r2 = g.custom and g.summary == "Keep the turrets on the north wall fed." and not g.builtin
@@ -3192,7 +3192,7 @@ def test_profile_store():
     finally:
         os.environ["FACTORIO_SERF_CONFIG"] = old
     got = [r1, r2, r3, r4, r5, r6, r7, r8]
-    check("profile store: four built-ins; yours saved outside the app, overriding a built-in by name and deleted "
+    check("profile store: five built-ins; yours saved outside the app, overriding a built-in by name and deleted "
           "back to it; built-ins can't be deleted; a serf keeps its profile, else the one with its name",
           all(got), got)
 
@@ -3263,8 +3263,9 @@ def test_profile_chat():
         await a._on_chat({"player": "spam", "message": "@digger profile miner"})
         r5 = a.profile.name == "guard" and not a.orders  # another player's line changes nothing
         await a._on_chat({"player": "alex", "message": "@serf profiles"})
-        r6 = (said[-6].startswith("profiles (") and "- guard (yours) [digger]: Hold {the} line." not in said
-              and "- guard (yours) [digger]: Hold the east line." in said[-5:] and said[-4].startswith("- defender:"))
+        r6 = (said[-7].startswith("profiles (") and "- guard (yours) [digger]: Hold {the} line." not in said
+              and "- guard (yours) [digger]: Hold the east line." in said[-6:] and said[-5].startswith("- defender:")
+              and said[-4].startswith("- gunner:"))
         await a._on_chat({"player": "alex", "message": "@serf profile delete guard"})
         r7 = a.profile is None and said[-1] == "deleted your profile guard; digger now has no profile"
         return r1, r2, r3, r4, r5, r6, r7, not reads
@@ -5138,6 +5139,177 @@ def test_udp_file_replies():
     check("udp file replies: SERF_FILE_REPLIES=0, or a mod without the feature, keeps UDP replies",
           off[0] is False and off[1] == 21 and off[2] and old[0] is False and old[1] == 21 and old[2],
           (off[:3], old[:3]))
+
+
+def test_gunner_watch_words():
+    """The gunner's lines (stage 15): "set ammo N" and "watch off|on" are read by code; anything else isn't one. With
+    several serfs "@gunner ..." reaches the serfs with the gunner profile; they never go on to other players."""
+    from jev.actor import parse_watch
+    from jev.team import Seat, forwarded, route
+    cases = {"@gunner set ammo 20": ("ammo", "20"), "@bob ammo 15": ("ammo", "15"), "@g set ammo to 30 magazines":
+             ("ammo", "30"), "@gunner watch off": ("watch", "off"), "@gunner watch on": ("watch", "on"),
+             "@gunner watch": ("watch", ""), "@gunner pause turret watch": None, "@gunner turret watch pause":
+             ("watch", "off"), "@gunner watch the north wall for biters": None, "@gunner bring 20 ammo": None,
+             "@gunner set effort high": None}
+    got = {k: parse_watch(k) for k in cases}
+    check("gunner words: set ammo N and watch off/on are settings; orders that mention ammo aren't", got == cases, got)
+    seats = [Seat("miner"), Seat("bob", profile="gunner"), Seat("builder", touched=900.0)]
+    r1 = route("alex", "@gunner set ammo 20", "alex", seats, 1000.0)
+    r2 = route("alex", "@serf watch off", "alex", seats, 1000.0)
+    r3 = route("alex", "@gunner build a wall", "alex", seats, 1000.0)
+    r4 = route("alex", "@miner set ammo 5", "alex", seats, 1000.0)
+    check("gunner words: @gunner reaches the gunner-profile serf, @serf every serf, an order to @gunner goes as before",
+          r1 == ({"bob"}, "profile") and r2 == ({"miner", "bob", "builder"}, "settings") and r3[1] == "focus"
+          and r4 == ({"miner"}, "named"), (r1, r2, r3, r4))
+    check("gunner words: @all set ammo / watch off stay the owner's own (never forwarded)",
+          forwarded("@all set ammo 20", "alex") is None and forwarded("@all watch off", "alex") is None)
+
+
+class _TurretGame:
+    """A game for the turret watch: the newer mod's turrets op (or none), storage chests, take and insert."""
+    name, you, surface, away = "gunner", "alex", "nauvis", False
+
+    def __init__(self, turrets, chests, features=("turrets",), ammo_slot=False):
+        self.turrets, self.chests, self.features = turrets, chests, features  # [x, y, {ammo}, ghost], {(x, y): {}}
+        self.inv, self.said, self.calls, self.acts = {}, [], [], []
+        # as in the game: magazines the serf takes go to its gun's ammo slot, which `self` (main inventory only)
+        # doesn't report; an insert still draws on them (stage 15's live finding)
+        self.ammo_slot, self.ammo = ammo_slot, {}
+
+    async def me(self):
+        return {"position": [0.0, 0.0], "inventory": dict(self.inv), "surface": "nauvis"}
+
+    async def say(self, text):
+        self.said.append(text)
+
+    async def cancel(self, reason="", job=None):
+        pass
+
+    async def scan(self, center=None, radius=24, **_):
+        return await self.call("scan")
+
+    async def call(self, op, timeout=30, **kw):
+        self.calls.append(op)
+        if op == "ping":
+            return {"version": "0.4.6", "features": list(self.features)}
+        if op == "turrets":
+            return {"turrets": [{"p": [x, y], "name": n, "ammo": dict(a), "ghost": g}
+                                for x, y, a, g, n in self.turrets]}
+        if op == "sources":
+            out, tot = {}, {}
+            for item in kw.get("items") or []:
+                out[item] = [{"p": list(p), "n": c[item]} for p, c in self.chests.items() if c.get(item)]
+                tot[item] = sum(s["n"] for s in out[item])
+            return {"sources": out, "totals": tot}
+        return {}
+
+    async def run(self, a, timeout=None, **_):
+        self.acts.append(a)
+        if a["op"] == "take":
+            c = self.chests[(a["x"], a["y"])]
+            n = min(int(a["count"]), c.get(a["item"], 0))
+            c[a["item"]] -= n
+            held = self.ammo if self.ammo_slot and a["item"].endswith("-magazine") else self.inv
+            held[a["item"]] = held.get(a["item"], 0) + n
+            return {"ok": n > 0, "msg": f"took {n}"}
+        if a["op"] == "insert":
+            t = next(t for t in self.turrets if t[0] == a["x"] and t[1] == a["y"])
+            item = a["item"]
+            n = min(int(a["count"]), self.inv.get(item, 0) + self.ammo.get(item, 0))
+            if n <= 0:
+                return {"ok": False, "msg": f"no {item} in inventory"}
+            main = min(n, self.inv.get(item, 0))
+            self.inv[item] = self.inv.get(item, 0) - main
+            self.ammo[item] = self.ammo.get(item, 0) - (n - main)
+            t[2][item] = t[2].get(item, 0) + n
+            return {"ok": True, "msg": f"inserted {n}"}
+        return {"ok": False, "msg": "not here"}
+
+
+def test_gunner_watch():
+    """The turret watch (stage 15): a turret holding a kind of magazine gets that kind; short of ammo, the nearest
+    turrets get the threshold first and the shortage is said once; a rebuild order isn't asked twice; rocket turrets
+    aren't watched; a serf without the gunner profile answers a gunner line by name and does nothing else."""
+    import asyncio as _a
+    import tempfile
+    from jev import profiles
+    from jev.actor import Actor
+
+    def gunner(g):
+        a = Actor(g, None, Path(tempfile.mkdtemp()), "gunner", think=False)
+        a.set_profile(profiles.load("gunner"))
+        return a
+
+    async def run():
+        out = []
+        pierce, fire = "piercing-rounds-magazine", "firearm-magazine"
+        g = _TurretGame([[10.0, 0.0, {pierce: 3}, False, "gun-turret"], [20.0, 0.0, {}, False, "gun-turret"],
+                         [30.0, 0.0, {}, False, "rocket-turret"]], {(5.0, 5.0): {pierce: 40, fire: 100}})
+        a = gunner(g)
+        await a.turret_watch_once()
+        t1, t2, rocket = g.turrets
+        out.append(t1[2] == {pierce: 20} and t2[2] == {pierce: 20} and rocket[2] == {})
+        g = _TurretGame([[10.0, 0.0, {fire: 0}, False, "gun-turret"], [20.0, 0.0, {}, False, "gun-turret"],
+                         [-90.0, 0.0, {}, False, "gun-turret"]], {(5.0, 5.0): {fire: 25}})
+        a = gunner(g)
+        await a.turret_watch_once()
+        await a.turret_watch_once()
+        loads = [sum(t[2].values()) for t in g.turrets]
+        short = [s for s in g.said if "not enough ammo" in s and "[gps=-90,0]" in s]
+        out.append(loads == [10, 10, 5] and len(short) == 1)
+        g = _TurretGame([[10.0, 0.0, {}, True, "gun-turret"]], {})
+        a = gunner(g)
+        await a.turret_watch_once()
+        a.orders[0].status = "failed"
+        await a.turret_watch_once()
+        out.append(len(a.orders) == 1 and "[gps=10,0]" in a.orders[0].text and not a.orders[0].points)
+        g = _TurretGame([[10.0, 0.0, {}, False, "gun-turret"]], {(5.0, 5.0): {fire: 50}})
+        b = Actor(g, None, Path(tempfile.mkdtemp()), "digger", think=False)
+        await b._on_chat({"player": "alex", "message": "@digger set ammo 20"})
+        await b.turret_watch_once()
+        out.append(g.said and "gunner profile" in g.said[-1] and b.turret_ammo == 10 and not g.turrets[0][2])
+        return out
+    got = _a.run(run())
+    check("gunner watch: the turret's own kind of magazine; threshold first when short, said once; one rebuild "
+          "order; rocket turrets and non-gunners left alone", all(got), got)
+
+
+def test_gunner_ammo_slot():
+    """Stage 15's live finding: magazines the gunner takes land in its gun's ammo slot, which the mod's `self` op
+    (main inventory only) doesn't report. The watch still loads the low turrets with them, takes no more than it
+    needs when two chests hold ammo, and a second pass with every turret full takes nothing from storage."""
+    import asyncio as _a
+    import tempfile
+    from jev import profiles
+    from jev.actor import Actor
+
+    fire = "firearm-magazine"
+
+    async def run():
+        out = []
+        g = _TurretGame([[10.0, 0.0, {fire: 2}, False, "gun-turret"], [20.0, 0.0, {}, False, "gun-turret"]],
+                        {(5.0, 5.0): {fire: 200}}, ammo_slot=True)
+        a = Actor(g, None, Path(tempfile.mkdtemp()), "gunner", think=False)
+        a.set_profile(profiles.load("gunner"))
+        await a.turret_watch_once()
+        loads = [sum(t[2].values()) for t in g.turrets]
+        left = g.chests[(5.0, 5.0)][fire]
+        await a.turret_watch_once()
+        out.append((loads, left, g.chests[(5.0, 5.0)][fire], dict(g.ammo)))
+        ok1 = min(loads) >= 10 and g.chests[(5.0, 5.0)][fire] == left and left >= 200 - 38
+        g = _TurretGame([[10.0, 0.0, {}, False, "gun-turret"]], {(5.0, 5.0): {fire: 15}, (6.0, 5.0): {fire: 50}},
+                        ammo_slot=True)
+        a = Actor(g, None, Path(tempfile.mkdtemp()), "gunner", think=False)
+        a.set_profile(profiles.load("gunner"))
+        await a.turret_watch_once()
+        taken = 65 - sum(c[fire] for c in g.chests.values())
+        out.append((sum(g.turrets[0][2].values()), taken))
+        ok2 = sum(g.turrets[0][2].values()) == 20 and taken == 20
+        return ok1 and ok2, out
+    ok, got = _a.run(run())
+    check("gunner watch: magazines in the gun's ammo slot (not in `self`) still load the turrets; no more taken than "
+          "needed from two chests; a pass with all full takes nothing", ok, got)
+
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):

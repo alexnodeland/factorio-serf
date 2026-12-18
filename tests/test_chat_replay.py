@@ -65,6 +65,7 @@ class Case:
     expect: Callable[["Replay"], list]
     runs: dict = field(default_factory=dict)  # order id -> seconds its job takes (default: until stopped)
     game: dict = field(default_factory=dict)  # FakeGame attributes to set first (e.g. job: the running job)
+    setup: Callable | None = None  # fn(actor) before the lines (a profile, an order it noticed); in its own config
 
 
 # ---------------------------------------------------------------------------- fakes
@@ -181,6 +182,9 @@ async def replay(case: Case) -> Replay:
     real_time = actor_mod.time
     actor_mod.time = clock
     tmp = tempfile.TemporaryDirectory()
+    config = _os.environ["FACTORIO_SERF_CONFIG"]
+    if case.setup:  # (a profile or a setting it gives stays with this case)
+        _os.environ["FACTORIO_SERF_CONFIG"] = str(Path(tmp.name) / "config")
     try:
         g = FakeGame(clock)
         for k, v in case.game.items():
@@ -206,6 +210,8 @@ async def replay(case: Case) -> Replay:
             return False
 
         a.runner.tidy, a._mine_near, a._do_order = no_tidy, mine_near, job
+        if case.setup:
+            case.setup(a)
         work = asyncio.create_task(a._work_loop())
         seen = set()
         for ln in case.lines:
@@ -232,6 +238,7 @@ async def replay(case: Case) -> Replay:
         return r
     finally:
         actor_mod.time = real_time
+        _os.environ["FACTORIO_SERF_CONFIG"] = config
         tmp.cleanup()
 
 
@@ -449,6 +456,40 @@ def expect_rules_fallback(r):
     return out
 
 
+def _gunner(a):
+    from jev import profiles
+    a.set_profile(profiles.load("gunner"))
+
+
+def _gunner_rebuilding(a):
+    _gunner(a)
+    a._ask_rebuild([{"x": 30.5, "y": 0.5, "ghost": True}], "nauvis")  # what a watch pass does for a destroyed turret
+
+
+def expect_gunner_settings(r):
+    out = []
+    if r.actor.turret_ammo != 20 or r.actor.turret_watch_on:
+        out.append(f"ammo {r.actor.turret_ammo}, watch on {r.actor.turret_watch_on}")
+    if not any("20 magazines" in s for s in r.said) or not any("watch is off" in s for s in r.said):
+        out.append(f"said {r.said}")
+    if r.orders or r.reader.seen:
+        out.append(f"orders {[o.text for o in r.orders]}, reader saw {len(r.reader.seen)} lines")
+    from jev import profiles
+    if profiles.watch_settings("serf") != {"ammo": 20, "on": False}:
+        out.append(f"not kept: {profiles.watch_settings('serf')}")
+    return out
+
+
+def expect_rebuild_preempted(r):
+    out = []
+    first = r.order(1)
+    if not first or not first.text.startswith("(noticed) rebuild") or first.status != "cancelled":
+        out.append(f"the rebuild order: {first and (first.text[:40], first.status)}")
+    if not r.order(2) or "a player's order comes first" not in r.game.cancels:
+        out.append(f"orders {[(o.text[:30], o.status) for o in r.orders]}, cancels {r.game.cancels}")
+    return out
+
+
 CASES = [
     Case("name only gets an answer, no order", [L(0, "serf"), L(3, "@serf")], expect_name_only),
     Case("small talk gets a one-line reply, no order",
@@ -481,6 +522,11 @@ CASES = [
     Case("with Opus unreachable, an @ is still an order and stop still stops", [
         L(0, "@serf build a wall around the base", ERROR), L(20, "stop", ERROR), L(30, "nice weather", ERROR)],
          expect_rules_fallback),
+    Case("a gunner's ammo and watch lines are settings, kept, never orders or model calls", [
+        L(0, "@serf set ammo 20"), L(5, "@serf watch off")], expect_gunner_settings, game={"you": "player"},
+         setup=_gunner),
+    Case("a player's order cancels the gunner's rebuild order it noticed by itself", [
+        L(10, "@serf build 10 stone furnaces", D("new_job"))], expect_rebuild_preempted, setup=_gunner_rebuilding),
 ]
 
 
